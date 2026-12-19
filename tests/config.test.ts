@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +41,21 @@ test('parseConfig 填充全部默认值', () => {
   assert.deepEqual(config.notifications, { webhook: [] });
   assert.deepEqual(config.web, { enabled: true, host: '0.0.0.0', port: 8080, token: '' });
   assert.equal(config.sources[0]?.method, 'GET');
+});
+
+test('state_dir：配置里写了以配置为准，没写用环境变量 VPSMONITOR_STATE_DIR，再没有才是 ./data', (t) => {
+  const raw = { sources: [{ id: 'a', name: 'A', type: 'html', url: 'https://e.com', items: { selector: '.x', name: '.n' } }] };
+  assert.equal(parseConfig(raw, {}).global.state_dir, './data');
+  assert.equal(parseConfig(raw, { VPSMONITOR_STATE_DIR: '  ' }).global.state_dir, './data', '环境变量只有空白时视为没设置');
+  assert.equal(parseConfig(raw, { VPSMONITOR_STATE_DIR: '/data' }).global.state_dir, '/data');
+  assert.equal(parseConfig({ ...raw, global: { state_dir: '/elsewhere' } }, { VPSMONITOR_STATE_DIR: '/data' }).global.state_dir, '/elsewhere');
+
+  // 从文件加载时同样生效：镜像里映射进来的自定义配置不写 state_dir，状态库也会落到 /data
+  const dir = tempDir(t);
+  const file = path.join(dir, 'config.yaml');
+  writeFileSync(file, 'sources:\n  - id: a\n    name: A\n    type: html\n    url: https://e.com\n    items: { selector: ".i", name: ".n" }\n');
+  assert.equal(loadConfigFile(file, { VPSMONITOR_STATE_DIR: '/data' }).global.state_dir, '/data');
+  assert.equal(loadConfigFile(file, {}).global.state_dir, './data');
 });
 
 test('parseConfig：间隔过短、id 重复、正则非法、缺字段都给出可读错误', () => {
@@ -120,7 +135,7 @@ test('loadConfigFile：YAML 锚点与合并键、环境变量、错误提示', (
   assert.throws(() => loadConfigFile(file, {}), /不是合法的 YAML/);
   writeFileSync(file, 'sources: []\n');
   assert.throws(() => loadConfigFile(file, {}), /配置校验失败[\s\S]*sources/);
-  assert.throws(() => loadConfigFile(path.join(dir, 'nope.yaml'), {}), /找不到配置文件/);
+  assert.throws(() => loadConfigFile(path.join(dir, 'nope.yaml'), {}), /找不到配置文件 .*VPSMONITOR_CONFIG.*镜像内置的默认配置/);
 });
 
 test('loadConfigFile：几十个数据源共用锚点时不应触发别名数量上限', (t) => {
@@ -172,6 +187,18 @@ test('ConfigLoader：reload 与 watch', async (t) => {
   assert.equal(errors.length, 1, '非法配置应通过 onError 上报');
   assert.match(errors[0] ?? '', /不是合法的 YAML/);
   assert.equal(loader.current.sources[0]?.name, 'A3', '非法配置不覆盖当前配置，合法配置生效');
+
+  // 编辑器式的保存（先写临时文件，再改名覆盖）同样触发重载，之后继续原地修改也仍然有效
+  const content = (name: string): string =>
+    `web:\n  enabled: false\nsources:\n  - id: a\n    name: ${name}\n    type: html\n    url: https://e.com\n    items: { selector: ".i", name: ".n" }\n`;
+  const tmp = path.join(dir, 'config.yaml.tmp');
+  writeFileSync(tmp, content('A4'));
+  renameSync(tmp, file);
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  writeFileSync(file, content('A5'));
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(changes, ['change:A3', 'change:A4', 'change:A5']);
+  assert.equal(errors.length, 1, '替换文件不算错误');
 });
 
 test('仓库默认配置：两家商店的全部分组都在，默认没有任何预选规则', () => {

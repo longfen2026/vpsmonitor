@@ -98,15 +98,14 @@ jobs:
           # 一些工具显示不了。需要供应链证明时改成 provenance: true
           provenance: false
 
-      # 推送后把镜像拉回来启动一次，确认镜像里的程序能跑起来。
-      # help 不需要配置文件也不联网，适合做这个检查。
+      # 推送后在 runner 上把镜像跑起来：只映射端口、其余用默认值启动，检查看板、状态库和配置热重载。
+      # 启动时映射一份测试配置（只有一个指向本机空端口的数据源），不会去访问被监控的站点。
+      # 脚本见 scripts/smoke-test.sh
       - name: Smoke test
         if: github.event_name != 'pull_request'
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          docker pull "$IMAGE@$DIGEST"
-          docker run --rm "$IMAGE@$DIGEST" help
+        run: bash scripts/smoke-test.sh "$IMAGE@$DIGEST"
 
       - name: Write job summary
         env:

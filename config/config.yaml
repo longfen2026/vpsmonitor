@@ -1,4 +1,7 @@
-# vpsmonitor 配置。保存后自动热重载；密钥用 ${变量名} 从 .env / 环境变量读取。
+# vpsmonitor 配置。保存后自动热重载；密钥用 ${变量名} 从 .env / 环境变量读取，不要把密钥写进这个文件。
+#
+# Docker 镜像内置了这份文件的副本，不映射配置也能按这里的默认值运行。
+# 要修改时，把宿主机上含 config.yaml 的目录映射到容器的 /app/config（会盖掉内置的那份），见 README。
 
 global:
   interval: 60s # 默认轮询间隔，不能小于 min_interval

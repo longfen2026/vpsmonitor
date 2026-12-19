@@ -35,7 +35,10 @@ export function expandEnv<T>(value: T, env: NodeJS.ProcessEnv = process.env): T 
 
 export function loadConfigFile(filePath: string, env: NodeJS.ProcessEnv = process.env): Config {
   if (!fs.existsSync(filePath)) {
-    throw new ConfigError(`找不到配置文件 ${filePath}`);
+    throw new ConfigError(
+      `找不到配置文件 ${filePath}。可以用 --config 或环境变量 VPSMONITOR_CONFIG 指定路径；` +
+        'Docker 里把含 config.yaml 的目录映射到容器的 /app/config，不映射则使用镜像内置的默认配置',
+    );
   }
   let raw: unknown;
   try {
@@ -46,7 +49,7 @@ export function loadConfigFile(filePath: string, env: NodeJS.ProcessEnv = proces
   } catch (err) {
     throw new ConfigError(`${filePath} 不是合法的 YAML: ${err instanceof Error ? err.message : String(err)}`);
   }
-  return parseConfig(expandEnv(raw, env));
+  return parseConfig(expandEnv(raw, env), env);
 }
 
 /** 读取配置并监听文件变化；热重载失败时沿用上一份有效配置。 */
@@ -87,19 +90,42 @@ export class ConfigLoader {
         }
       }, 300);
     };
-    let watcher: fs.FSWatcher;
+    const watchers = new Set<fs.FSWatcher>();
+    const track = (watcher: fs.FSWatcher): fs.FSWatcher => {
+      watcher.on('close', () => watchers.delete(watcher));
+      watcher.on('error', () => {});
+      watchers.add(watcher);
+      return watcher;
+    };
+    // 文件本身的监听：Docker 里只映射单个配置文件时，宿主机那边的写入只落在文件上，
+    // 目录上的监听收不到这个事件。文件不存在或系统不允许时先不管，目录上一有动静再重开
+    let fileWatcher: fs.FSWatcher | undefined;
+    const watchFile = (): void => {
+      fileWatcher?.close();
+      fileWatcher = undefined;
+      try {
+        fileWatcher = track(fs.watch(this.filePath, () => schedule()));
+      } catch {
+        // 忽略
+      }
+    };
     try {
-      watcher = fs.watch(dir, (_event, filename) => {
-        if (!filename || filename === base) schedule();
-      });
+      // 目录上的监听管两件事：文件内容变化，以及文件被编辑器整体替换（rename）
+      track(
+        fs.watch(dir, (_event, filename) => {
+          if (!filename || filename !== base) return;
+          watchFile();
+          schedule();
+        }),
+      );
     } catch (err) {
       handlers.onError(new ConfigError(`无法监听配置目录 ${dir}: ${String(err)}`));
       return () => {};
     }
-    watcher.on('error', () => {});
+    watchFile();
     return () => {
       clearTimeout(timer);
-      watcher.close();
+      for (const watcher of watchers) watcher.close();
     };
   }
 }

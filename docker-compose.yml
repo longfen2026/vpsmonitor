@@ -1,24 +1,33 @@
+# 默认就是最简运行：docker compose up -d 只依赖端口映射，其余全是镜像自带的默认值
+# （内置 config/config.yaml、状态库存 /data、时区 Asia/Shanghai）。下面带“可选”的项按需打开。
 services:
   vpsmonitor:
+    # 默认使用 GitHub Actions 发布的镜像，docker compose up -d 会自动拉取；
+    # 要从源码构建时加 --build，构建出来的镜像也用这个名字
+    image: ghcr.io/longfen2026/vpsmonitor:latest
     build: .
-    image: vpsmonitor:latest
     container_name: vpsmonitor
     restart: unless-stopped
     ports:
-      # 宿主机端口:容器端口。改了 config.yaml 的 web.port 时，容器端口要跟着改，
+      # 宿主机端口:容器端口。改宿主机端口：在 .env 里写 VPSMONITOR_PORT=9080，或 VPSMONITOR_PORT=9080 docker compose up -d
+      # 容器内的端口跟着 config.yaml 的 web.port 走；改了它，这里右边的 8080 要一起改，
       # 并设置环境变量 HEALTHCHECK_URL=http://127.0.0.1:<新端口>/healthz
       - "${VPSMONITOR_PORT:-8080}:8080"
+    # 可选：Telegram token 等密钥放在 .env（cp .env.example .env 后填写）。没有这个文件也能按默认值启动
     env_file:
-      # Telegram token 等密钥放这里：cp .env.example .env
-      - .env
+      - path: .env
+        required: false
     environment:
+      # 时区默认 Asia/Shanghai；要改就在 .env 里写 TZ=...，或命令行传入：TZ=America/New_York docker compose up -d
       TZ: ${TZ:-Asia/Shanghai}
+      # 状态库放具名卷 vpsmonitor-data。镜像以非 root 运行：具名卷会自动带上正确的属主，
+      # 改成绑定宿主机目录的话要先 chown 1000:1000
       VPSMONITOR_STATE_DIR: /data
     volumes:
-      # 配置目录只读挂载，改 config.yaml 保存后容器内自动热重载
-      - ./config:/app/config:ro
-      # 状态库放具名卷：镜像以非 root 运行，具名卷会自动带上正确的属主，绑定宿主机目录则要手动 chown 1000:1000
       - vpsmonitor-data:/data
+      # 可选：用自己的配置时取消下面这行注释，把含 config.yaml 的目录映射进去，保存后自动热重载。
+      # 不映射时用的是镜像内置的默认配置
+      # - ./config:/app/config:ro
     stop_grace_period: 20s
 
 volumes:

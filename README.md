@@ -12,30 +12,65 @@ VPS 库存监控：按设定间隔轮询商品页，**选中的套餐库存 > 0 
 
 ## 快速开始（Docker）
 
+镜像 `ghcr.io/longfen2026/vpsmonitor` 支持 `linux/amd64` 和 `linux/arm64`，由 GitHub Actions 自动构建（`.github/workflows/dockerbuild.yaml`）。**只映射端口就能跑**，其余全用镜像自带的默认值：
+
 ```bash
-cp .env.example .env          # 填入 Telegram token 和 chat_id
-docker compose up -d --build
+docker run -d --name vpsmonitor -p 8080:8080 -v vpsmonitor-data:/data ghcr.io/longfen2026/vpsmonitor:latest
 ```
 
-打开 `http://<服务器IP>:8080` 看看板：按厂商分区 → 分组 → 套餐，勾选套餐左侧的方框（或点分组、厂商右侧的「全部监控」），选中的套餐有货时才会推送通知。`./config/config.yaml` 是监控配置，改完保存即生效，不用重启。
+打开 `http://<服务器IP>:8080` 看看板：按厂商分区 → 分组 → 套餐，勾选套餐左侧的方框（或点分组、厂商右侧的「全部监控」），选中的套餐有货时才会推送通知。
 
-| 路径 | 说明 |
+用 Docker Compose（克隆本仓库后）：
+
+```bash
+cp .env.example .env      # 可选：要发 Telegram 通知时填写
+docker compose up -d      # 自动拉取上面的镜像；想从源码构建就加 --build
+```
+
+镜像第一次发布后默认是私有的：拉取前先到 GitHub 的 Packages 页面把这个镜像改成 Public，或者用带 `read:packages` 权限的 token 执行 `docker login ghcr.io`。
+
+### 镜像自带的默认值
+
+| 项 | 默认值 | 怎么改 |
+| --- | --- | --- |
+| 配置 | 镜像内置的 `config/config.yaml`（就是本仓库这份） | 映射自己的配置文件，见下一节 |
+| 状态库 | `/data`，勾选、监控状态、事件都在这里 | 挂一个卷到 `/data`。不挂也能跑，但状态存在匿名卷里，容器删除后就没了 |
+| 时区 | `Asia/Shanghai` | `-e TZ=America/New_York`；Compose 里在 `.env` 写 `TZ=...`，或 `TZ=America/New_York docker compose up -d` |
+| 看板端口 | 容器内 `8080` | 只改宿主机端口：`-p 9080:8080`，Compose 里设 `VPSMONITOR_PORT=9080`。改容器内端口要改配置的 `web.port` |
+| 通知渠道 | 未配置，只记录到看板和事件流 | 环境变量 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`、`TELEGRAM_PROXY`，或 `--env-file .env` |
+| 看板令牌 | 不需要令牌 | `-e WEB_TOKEN=...`。**端口暴露到公网时务必设置** |
+
+### 使用自己的配置文件
+
+把配置映射进容器，会盖掉镜像内置的那份，保存后自动热重载：
+
+```bash
+# 推荐：映射整个目录（宿主机目录里要有 config.yaml），编辑器怎么保存都能热重载
+-v ./config:/app/config:ro
+
+# 或者只映射一个文件
+-v ./my-config.yaml:/app/config/config.yaml:ro
+```
+
+只映射单个文件时，原地写入能触发热重载；用“写临时文件再改名”的编辑器保存后，容器里看到的仍是旧文件，需要重启容器。也可以用环境变量 `VPSMONITOR_CONFIG` 把配置指到别的路径。不要把一个空目录映射到 `/app/config`，那会把内置配置盖掉。
+
+| 路径（Compose） | 说明 |
 | --- | --- |
-| `./config/` | 配置目录，只读挂进容器 |
-| 具名卷 `vpsmonitor-data` | 状态库（监控状态、勾选、事件），挂在 `/data` |
-| `.env` | 密钥，通过 `${变量名}` 被配置引用 |
+| `docker-compose.yml` | 默认只有端口映射和状态卷；可选的配置挂载写在注释里，要用时取消注释 |
+| 具名卷 `vpsmonitor-data` | 状态库，挂在 `/data` |
+| `.env` | 可选。密钥通过 `${变量名}` 被配置引用 |
 
 ### 拿到 Telegram token 和 chat_id
 
 1. 在 Telegram 找 **@BotFather**，发送 `/newbot`，得到 `bot_token`。
 2. `chat_id`：私聊机器人 **@userinfobot** 直接查看；发到群组则先把机器人拉进群，打开 `https://api.telegram.org/bot<token>/getUpdates`，取里面的 `chat.id`（负数）。
-3. 验证链路：
+3. 验证链路（用 `docker run` 启动的话把 `docker compose exec` 换成 `docker exec`）：
 
    ```bash
    docker compose exec vpsmonitor node dist/cli.js notify test
    ```
 
-4. 国内机器访问不了 Telegram 时，在 `.env` 里设 `TELEGRAM_PROXY=http://host:port`。
+4. 国内机器访问不了 Telegram 时设置 `TELEGRAM_PROXY=http://host:port`。
 
 ### 确认能抓到库存
 
@@ -96,7 +131,7 @@ npm start            # = node dist/cli.js run
 | `global.concurrency` | `3` | 同时进行的抓取数上限 |
 | `global.host_gap` | `2s` | 同一站点两次请求的最小间隔 |
 | `global.on_start` | `notify` | 被 `watch` 预选的套餐第一次出现就有货时是否通知（`silent` 只记录基线） |
-| `global.state_dir` | `./data` | 状态库目录；compose 里设成 `/data` |
+| `global.state_dir` | `./data` | 状态库目录。配置里没写这一项时用环境变量 `VPSMONITOR_STATE_DIR`（镜像里设成了 `/data`） |
 | `notify.min_stock` | `1` | 库存数达到多少算有货 |
 | `notify.renotify_after` | `30m` | 持续有货时的重复提醒间隔，`0` 关闭 |
 | `notify.on_sold_out` | `false` | 售罄是否通知 |
@@ -260,7 +295,7 @@ src/
   web/           server.ts（Fastify、SSE、鉴权）
 ui/              看板页面（原生 TS + CSS，esbuild 打包到 dist/ui）
 tests/           node:test；fixtures/ 是两家站点的真实页面样本
-scripts/         build-ui.mjs  capture-fixtures.mjs  healthcheck.mjs
+scripts/         build-ui.mjs  capture-fixtures.mjs  healthcheck.mjs  smoke-test.sh（CI 里跑镜像冒烟测试）
 ```
 
 ```bash

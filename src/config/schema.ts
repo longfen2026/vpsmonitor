@@ -171,9 +171,14 @@ const RAW_DEFAULTS = {
   web: { enabled: true, host: '0.0.0.0', port: 8080, token: '' },
 };
 
-function section(raw: Record<string, unknown>, key: string): Record<string, unknown> {
+function section(raw: Record<string, unknown>, key: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
   const value = raw[key];
-  return { ...RAW_DEFAULTS[key as keyof typeof RAW_DEFAULTS], ...(value && typeof value === 'object' ? (value as Record<string, unknown>) : {}) };
+  // 优先级：配置文件里写的 > overrides（来自环境变量）> 内置默认值
+  return {
+    ...RAW_DEFAULTS[key as keyof typeof RAW_DEFAULTS],
+    ...overrides,
+    ...(value && typeof value === 'object' ? (value as Record<string, unknown>) : {}),
+  };
 }
 
 /** 去掉值为空字符串的键：`${VAR:-}` 这种“留空即不启用”的写法靠它生效。 */
@@ -193,14 +198,16 @@ export type JsonSource = z.output<typeof jsonSource>;
 
 export class ConfigError extends Error {}
 
-export function parseConfig(raw: unknown): Config {
+/** 校验并补全配置。配置文件里没写 state_dir 时，用环境变量 VPSMONITOR_STATE_DIR（镜像里设成了 /data），再不行才是 ./data。 */
+export function parseConfig(raw: unknown, env: NodeJS.ProcessEnv = process.env): Config {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ConfigError('配置文件内容必须是一个 YAML 对象');
   }
   const input = raw as Record<string, unknown>;
+  const stateDir = env.VPSMONITOR_STATE_DIR?.trim();
   const materialized = pruneEmpty({
     ...input,
-    global: section(input, 'global'),
+    global: section(input, 'global', stateDir ? { state_dir: stateDir } : {}),
     notify: section(input, 'notify'),
     notifications: section(input, 'notifications'),
     web: section(input, 'web'),
