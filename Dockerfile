@@ -1,12 +1,16 @@
 # 三阶段：装依赖 → 编译 → 运行。依赖全部是纯 JS，没有原生编译，构建不依赖编译工具链。
 # 当前只支持服务端渲染的页面 / JSON 接口；需要无头浏览器的站点暂未支持。
+#
+# 前两个阶段固定在构建机上执行（--platform=$BUILDPLATFORM）：交叉构建 arm64 镜像时，
+# npm 和 tsc 不必在模拟环境里跑，只有最后的运行阶段按目标平台生成。产物都是纯 JS，
+# 所以在 amd64 上装出来的 node_modules 放进 arm64 镜像同样能用。
 
-FROM node:24-bookworm-slim AS deps
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-FROM node:24-bookworm-slim AS build
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci

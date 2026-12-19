@@ -1,0 +1,129 @@
+# 在 GitHub Actions 里构建镜像，推送到 GitHub 自带的镜像仓库 ghcr.io。
+#
+# 触发方式与产物：
+#   - 推送到 main        构建 linux/amd64 + linux/arm64，打 main / latest / sha-xxxxxxx 标签并推送
+#   - 推送 v* 版本标签   构建，打 1.2.3 / 1.2 / latest / sha-xxxxxxx 标签并推送
+#   - Pull Request       只构建不推送（这是验证 Dockerfile 能否构建的时机）
+#   - 手动触发           在所选分支上构建并推送
+#
+# 推送用的是 Actions 自带的 GITHUB_TOKEN，不用另外配置密钥。
+# 镜像第一次发布后默认是私有的：到 GitHub 个人页 Packages → 这个镜像 → Package settings
+# 把可见性改成 Public，之后才能匿名 docker pull；否则要先 docker login ghcr.io
+# （用带 read:packages 权限的 token）。
+name: Docker Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# 同一分支上有新提交时取消还没跑完的旧构建；版本标签不取消，保证每个版本都完整发布
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build and push image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # 推送到 ghcr.io 需要。来自 fork 的 Pull Request 拿到的令牌是只读的，那种情况也不推送
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # 镜像名必须全小写（仓库改名带大写时也要能推送）。只转换变量值，别把整行转小写，否则变量名也变了
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
+      # runner 是 amd64，arm64 靠 QEMU 模拟执行。Dockerfile 里装依赖和编译两个阶段固定在构建机平台上，
+      # 被模拟的只有运行阶段里几条很轻的指令。
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # 可选：在仓库 Secrets 里配置 DOCKERHUB_USERNAME / DOCKERHUB_TOKEN 后，
+      # 拉取 node 基础镜像时走登录通道，避开 GitHub 共享 IP 的匿名拉取限流；不配置也能跑
+      - name: Log in to Docker Hub (optional)
+        if: env.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@v4
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          # 分支名、PR 号、语义化版本、短提交号；latest 跟随 main 和 v* 标签
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # 构建缓存放在 GitHub Actions 自带的缓存里（每个仓库 10 GB，久不使用会被清理）
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # 不附带构建证明（attestation）：它会在镜像里多出显示为 unknown/unknown 的条目，
+          # 一些工具显示不了。需要供应链证明时改成 provenance: true
+          provenance: false
+
+      # 推送后把镜像拉回来启动一次，确认镜像里的程序能跑起来。
+      # help 不需要配置文件也不联网，适合做这个检查。
+      - name: Smoke test
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker pull "$IMAGE@$DIGEST"
+          docker run --rm "$IMAGE@$DIGEST" help
+
+      - name: Write job summary
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo '### 镜像信息'
+            echo ''
+            echo '```'
+            echo "$TAGS"
+            echo "$IMAGE@$DIGEST"
+            echo '```'
+            echo ''
+            echo '拉取：'
+            echo ''
+            echo '```'
+            echo "docker pull $IMAGE:latest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
