@@ -1,0 +1,197 @@
+# vpsmonitor 配置。保存后自动热重载；密钥用 ${变量名} 从 .env / 环境变量读取。
+
+global:
+  interval: 60s # 默认轮询间隔，不能小于 min_interval
+  min_interval: 10s
+  timeout: 30s # 从国内访问 PoloCloud 单次要 5~10 秒，超时别设太短
+  concurrency: 3 # 同时进行的抓取数上限
+  host_gap: 2s # 同一站点两次请求的最小间隔
+  state_dir: ${VPSMONITOR_STATE_DIR:-./data}
+  on_start: notify # 首次启动时，本来就有货的套餐是否通知（notify | silent）
+
+notify:
+  min_stock: 1 # 库存数 ≥ 此值即视为有货
+  renotify_after: 30m # 持续有货时的重复提醒间隔，0 = 不重复
+  on_sold_out: false # 售罄时是否通知
+  on_error: true # 数据源连续失败时是否告警
+  error_after: 3 # 连续失败几次算异常
+
+notifications:
+  telegram:
+    # 都留空则不启用 Telegram
+    bot_token: ${TELEGRAM_BOT_TOKEN:-}
+    chat_id: ${TELEGRAM_CHAT_ID:-}
+    # 国内机器访问 Telegram 需要的 HTTP 代理
+    proxy: ${TELEGRAM_PROXY:-}
+  # 通用 Webhook：POST JSON（title / text / lines / url / timestamp），可接 Bark、飞书、钉钉、ntfy 等
+  # webhook:
+  #   - name: my-hook
+  #     url: https://example.com/hook
+  #     headers:
+  #       Authorization: Bearer xxx
+  #     # 不写 body 则发默认 JSON；写了则把 {{title}} {{text}} {{url}} {{timestamp}} 替换成 JSON 值
+  #     body: '{"msg_type": "text", "content": {"text": {{text}}}}'
+
+web:
+  enabled: true
+  host: 0.0.0.0
+  port: 8080
+  # 看板访问令牌；留空则不需要鉴权。端口暴露到公网时务必设置
+  token: ${WEB_TOKEN:-}
+
+# ---------- 取值规则 ----------
+# selector  匹配每个套餐卡片
+# name/id/price/url  "CSS选择器" 取文本，"CSS选择器@属性" 取属性，"@属性" 取卡片自身属性
+# quantity  对卡片文本跑正则，第一个捕获组（没有捕获组则整个匹配）作为库存数字
+# out_of_stock / out_of_stock_selector / in_stock  没有数字时的兜底：缺货文案 / 缺货元素 / 有货文案
+x-polocloud-items: &polocloud-items
+  selector: "div.package[id^='product']"
+  id: "@id" # product556，站内稳定的套餐 ID
+  name: "h3.package-title"
+  quantity: '(\d+)\s*(可用|Available)' # WHMCS 库存徽标「N 可用」（正则用单引号，反斜杠不需要转义）
+  out_of_stock: "缺货|Out of Stock|售罄"
+  out_of_stock_selector: "a.btn-order-now.disabled"
+  price: ".price-amount"
+  url: "a.btn-order-now@href"
+
+x-polocloud: &polocloud
+  type: html
+  interval: 60s
+  items: *polocloud-items
+
+x-vpssoy-items: &vpssoy-items
+  selector: "div.card.cartitem"
+  name: "h4"
+  quantity: '库存[:：]\s*(-?\d+)' # 「库存： N」，缺货时可以是负数
+  out_of_stock_selector: "img[src*='saleout']" # 售罄角标
+  price: "div.text-right"
+
+x-vpssoy: &vpssoy
+  type: html
+  interval: 60s
+  expect: "购物车"
+  items: *vpssoy-items
+
+sources:
+  # ---------- VPS.SOY（fid=1 下共 7 个商品组）----------
+  - id: vpssoy-hk-3net
+    name: VPS.SOY · 香港三网直连
+    url: https://www.vps.soy/cart?fid=1&gid=5
+    <<: *vpssoy
+  - id: vpssoy-hk-global
+    name: VPS.SOY · 香港 Global
+    url: https://www.vps.soy/cart?fid=1&gid=6
+    <<: *vpssoy
+  - id: vpssoy-sg-global
+    name: VPS.SOY · 新加坡 Global
+    url: https://www.vps.soy/cart?fid=1&gid=4
+    <<: *vpssoy
+  - id: vpssoy-jp-softbank
+    name: VPS.SOY · 日本 SoftBank
+    url: https://www.vps.soy/cart?fid=1&gid=2
+    <<: *vpssoy
+  - id: vpssoy-jp-iij
+    name: VPS.SOY · 日本 IIJ
+    url: https://www.vps.soy/cart?fid=1&gid=3
+    <<: *vpssoy
+  - id: vpssoy-uk-global
+    name: VPS.SOY · 英国 Global
+    url: https://www.vps.soy/cart?fid=1&gid=7
+    <<: *vpssoy
+  - id: vpssoy-sz-hk-ix
+    name: VPS.SOY · 深港IX
+    url: https://www.vps.soy/cart?fid=1&gid=8
+    <<: *vpssoy
+
+  # ---------- PoloCloud（只列页面上带库存数字的分组）----------
+  - id: polocloud-dedicated
+    name: PoloCloud · 独立服务器
+    url: https://polocloud.net/index.php?rp=/store/dedicated-server
+    expect: "独立服务器 - PoloCloud"
+    <<: *polocloud
+  - id: polocloud-hklite-web
+    name: PoloCloud · 香港Lite建站VPS
+    url: https://polocloud.net/index.php?rp=/store/hklite-web-vps
+    expect: "香港Lite建站VPS - PoloCloud"
+    <<: *polocloud
+  - id: polocloud-kr-nat
+    name: PoloCloud · 韩国家宽 NAT
+    url: https://polocloud.net/index.php?rp=/store/kr-nat
+    expect: "韩国家宽 NAT - PoloCloud"
+    <<: *polocloud
+  # 只关心其中某几个套餐时，用 watch 过滤（对 "id 名称" 做正则）。下面几组里只有个别套餐开了库存控制，
+  # 其余套餐页面没有库存数字，用 watch 收窄，避免看板里一堆“未知”。
+  - id: polocloud-tmnet-nat
+    name: PoloCloud · 马来西亚TMNet NAT
+    url: https://polocloud.net/index.php?rp=/store/tmnet-nat
+    expect: "马来西亚TMNet NAT - PoloCloud"
+    watch:
+      - "Malayisia-(512|1024)M"
+    <<: *polocloud
+  - id: polocloud-ctm-vds
+    name: PoloCloud · 澳门CTM VDS
+    url: https://polocloud.net/index.php?rp=/store/ctm-vds
+    expect: "澳门CTM VDS - PoloCloud"
+    <<: *polocloud
+  - id: polocloud-hinet-vds
+    name: PoloCloud · 台湾Hinet VDS
+    url: https://polocloud.net/index.php?rp=/store/hinet-vds
+    expect: "台湾Hinet VDS - PoloCloud"
+    <<: *polocloud
+  - id: polocloud-de-standard
+    name: PoloCloud · 德国 Standard VPS
+    url: https://polocloud.net/index.php?rp=/store/germany-standard-vps
+    expect: "德国 Standard VPS - PoloCloud"
+    watch:
+      - "DEStandard-512M"
+    <<: *polocloud
+  - id: polocloud-hklite-ipv6
+    name: PoloCloud · HKLite IPv6 VPS
+    url: https://polocloud.net/index.php?rp=/store/hklite-ipv6-vps
+    expect: "HKLite IPv6 VPS - PoloCloud"
+    watch:
+      - "HKLite6-512M-传家宝"
+    <<: *polocloud
+  - id: polocloud-jpntt-ipv6
+    name: PoloCloud · JPNTT IPv6 VPS
+    url: https://polocloud.net/index.php?rp=/store/jpntt6-vps
+    expect: "JPNTT IPv6 VPS - PoloCloud"
+    watch:
+      - "JPNTT6-512M-传家宝"
+    <<: *polocloud
+  - id: polocloud-sglite-ipv6
+    name: PoloCloud · SGLite IPv6 VPS
+    url: https://polocloud.net/index.php?rp=/store/sglite6-vps
+    expect: "SGLite IPv6 VPS - PoloCloud"
+    watch:
+      - "SGLite6-512M-传家宝"
+    <<: *polocloud
+  - id: polocloud-uslite-ipv6
+    name: PoloCloud · USLite IPv6 VPS
+    url: https://polocloud.net/index.php?rp=/store/uslite-ipv6-vps
+    expect: "USLite IPv6 VPS - PoloCloud"
+    <<: *polocloud
+  - id: polocloud-tw-ipv6
+    name: PoloCloud · TWLite IPv6 VPS
+    url: https://polocloud.net/index.php?rp=/store/tw-ipv6-vps
+    expect: "TWLite IPv6 VPS - PoloCloud"
+    watch:
+      - "TWLite6-512M-传家宝"
+    <<: *polocloud
+  - id: polocloud-us-lite
+    name: PoloCloud · 美国Lite VPS
+    url: https://polocloud.net/index.php?rp=/store/us-lite-vps
+    expect: "美国Lite VPS - PoloCloud"
+    watch:
+      - "USLite-512M"
+    <<: *polocloud
+  - id: polocloud-us-pro
+    name: PoloCloud · 美国Pro VPS
+    url: https://polocloud.net/index.php?rp=/store/uspro-vps
+    expect: "美国Pro VPS - PoloCloud"
+    watch:
+      - "USPro-512M"
+    <<: *polocloud
+
+  # PoloCloud 其余分组（香港/日本/台湾/新加坡/英国的 Lite/Premium/Standard、Pro 等）没有开启库存控制，
+  # 页面上没有库存数字，监控项会一直显示为“未知”，所以默认不收。要收的话照抄一段、改 id/name/url/expect 即可。

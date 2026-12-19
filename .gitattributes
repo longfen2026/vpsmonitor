@@ -1,0 +1,2 @@
+# 统一按 LF 检出：Windows 上若检出成 CRLF，会被带进 Docker 构建上下文
+* text=auto eol=lf

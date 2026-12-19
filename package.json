@@ -1,0 +1,32 @@
+{
+  "name": "vpsmonitor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "VPS 库存监控：轮询站点库存，有货时推送 Telegram 通知，自带轻量看板，以 Docker 运行",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/build-ui.mjs",
+    "typecheck": "tsc -p tsconfig.check.json && tsc -p ui/tsconfig.json",
+    "test": "node --disable-warning=ExperimentalWarning --test --test-timeout=30000 \"tests/**/*.test.ts\"",
+    "dev": "node --disable-warning=ExperimentalWarning src/cli.ts run",
+    "start": "node dist/cli.js run"
+  },
+  "dependencies": {
+    "@fastify/static": "^11.0.0",
+    "cheerio": "^1.2.0",
+    "domhandler": "^5.0.3",
+    "fastify": "^5.12.10",
+    "jsonpath-plus": "^11.3.0",
+    "undici": "^8.14.1",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2"
+  }
+}

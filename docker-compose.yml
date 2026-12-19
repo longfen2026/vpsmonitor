@@ -1,0 +1,25 @@
+services:
+  vpsmonitor:
+    build: .
+    image: vpsmonitor:latest
+    container_name: vpsmonitor
+    restart: unless-stopped
+    ports:
+      # 宿主机端口:容器端口。改了 config.yaml 的 web.port 时，容器端口要跟着改，
+      # 并设置环境变量 HEALTHCHECK_URL=http://127.0.0.1:<新端口>/healthz
+      - "${VPSMONITOR_PORT:-8080}:8080"
+    env_file:
+      # Telegram token 等密钥放这里：cp .env.example .env
+      - .env
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      VPSMONITOR_STATE_DIR: /data
+    volumes:
+      # 配置目录只读挂载，改 config.yaml 保存后容器内自动热重载
+      - ./config:/app/config:ro
+      # 状态库放具名卷：镜像以非 root 运行，具名卷会自动带上正确的属主，绑定宿主机目录则要手动 chown 1000:1000
+      - vpsmonitor-data:/data
+    stop_grace_period: 20s
+
+volumes:
+  vpsmonitor-data:

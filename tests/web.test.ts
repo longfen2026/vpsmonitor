@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { test, type TestContext } from 'node:test';
+import type { StatusSnapshot } from '../src/app.ts';
+import type { EventRecord } from '../src/core/types.ts';
+import { WebServer, type WebDeps } from '../src/web/server.ts';
+
+const TOKEN = 's3cret';
+
+function snapshot(): StatusSnapshot {
+  return {
+    generatedAt: 1,
+    configError: null,
+    settings: { interval: 60_000, on_start: 'notify', notifiers: ['telegram'] },
+    summary: { inStock: 1, outOfStock: 0, unknown: 0, sourcesOk: 1, sourcesError: 0 },
+    sources: [],
+    items: [],
+  };
+}
+
+async function start(t: TestContext, token = TOKEN): Promise<{ base: string; deps: WebDeps }> {
+  let listener: ((event: EventRecord) => void) | undefined;
+  const events: EventRecord[] = [
+    { id: 1, ts: 1, type: 'restock', sourceId: 's1', itemName: 'A', quantity: 2, message: '补货：A', notified: true, notifyError: null },
+    { id: 2, ts: 2, type: 'sold_out', sourceId: 's1', itemName: 'A', quantity: null, message: '售罄：A', notified: false, notifyError: null },
+  ];
+  const deps: WebDeps = {
+    snapshot: () => snapshot(),
+    eventsSince: (since) => events.filter((event) => event.id > since),
+    subscribe: (handler) => {
+      listener = handler;
+      return () => {
+        listener = undefined;
+      };
+    },
+    onStatus: () => () => {},
+    trigger: () => true,
+    hasSource: (id) => id === 's1',
+    testNotify: async () => ({ ok: true }),
+    host: '127.0.0.1',
+    port: 0,
+    token,
+  };
+  const server = new WebServer(deps);
+  await server.listen();
+  t.after(() => server.close());
+  // 测试内部通过闭包触发一次事件推送
+  (deps as WebDeps & { __emit?: (event: EventRecord) => void }).__emit = (event) => listener?.(event);
+  return { base: server.address, deps };
+}
+
+const auth = { authorization: `Bearer ${TOKEN}` };
+
+test('WebServer：healthz 免鉴权，/api/* 需要 token', async (t) => {
+  const { base } = await start(t);
+  assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
+
+  const health = await fetch(`${base}/healthz`);
+  assert.equal(health.status, 200);
+  assert.deepEqual(await health.json(), { ok: true });
+
+  assert.equal((await fetch(`${base}/api/status`)).status, 401);
+  assert.equal((await fetch(`${base}/api/status`, { headers: { authorization: 'Bearer wrong' } })).status, 401);
+  assert.equal((await fetch(`${base}/api/status?token=wrong`)).status, 401);
+  assert.equal((await fetch(`${base}/api/status`, { headers: auth })).status, 200);
+  assert.equal((await fetch(`${base}/api/status?token=${TOKEN}`)).status, 200, 'EventSource 只能用查询参数带 token');
+  assert.equal((await fetch(`${base}/api/status`, { headers: { cookie: `vpsmonitor_token=${TOKEN}` } })).status, 200);
+  assert.equal((await fetch(`${base}/api/status`, { headers: { 'x-auth-token': TOKEN } })).status, 200);
+});
+
+test('WebServer：手动检查与测试通知接口', async (t) => {
+  const { base } = await start(t);
+  const missing = await fetch(`${base}/api/sources/nope/check`, { method: 'POST', headers: auth });
+  assert.equal(missing.status, 404);
+  const triggered = await fetch(`${base}/api/sources/s1/check`, { method: 'POST', headers: auth });
+  assert.equal(triggered.status, 202);
+  assert.deepEqual(await triggered.json(), { started: true });
+  const notify = await fetch(`${base}/api/notify/test`, { method: 'POST', headers: auth });
+  assert.equal(notify.status, 200);
+  assert.deepEqual(await notify.json(), { ok: true });
+});
+
+test('WebServer：SSE 先补发历史事件，再实时推送', async (t) => {
+  const { base, deps } = await start(t);
+  const res = await fetch(`${base}/api/events?token=${TOKEN}&since=0`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') ?? '', /text\/event-stream/);
+  const reader = res.body?.getReader();
+  assert.ok(reader);
+  t.after(() => reader.cancel());
+  const decoder = new TextDecoder();
+
+  const first = decoder.decode((await reader.read()).value);
+  assert.match(first, /event: event\ndata: \{"id":1,/);
+  assert.match(first, /"id":2,/);
+  assert.match(first, /event: status/);
+
+  (deps as WebDeps & { __emit: (event: EventRecord) => void }).__emit({
+    id: 3, ts: 3, type: 'source_error', sourceId: 's1', itemName: null, quantity: null, message: '监控异常', notified: false, notifyError: null,
+  });
+  let got = '';
+  for (let i = 0; i < 5 && !got.includes('"id":3'); i += 1) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    got += decoder.decode(chunk.value);
+  }
+  assert.match(got, /event: event\ndata: \{"id":3,/);
+
+  const sinceOne = await fetch(`${base}/api/events?token=${TOKEN}&since=1`);
+  const reader2 = sinceOne.body?.getReader();
+  assert.ok(reader2);
+  const text = decoder.decode((await reader2.read())?.value);
+  assert.ok(!text.includes('"id":1,') && text.includes('"id":2,'), 'since 之后的才补发');
+  await reader2.cancel();
+});
+
+test('WebServer：token 为空时不鉴权；构建产物存在时提供看板页面', async (t) => {
+  const { base } = await start(t, '');
+  assert.equal((await fetch(`${base}/api/status`)).status, 200);
+  const ui = fileURLToPath(new URL('../dist/ui/index.html', import.meta.url));
+  if (!existsSync(ui)) {
+    t.skip('dist/ui 未构建，跳过静态页面检查');
+    return;
+  }
+  const page = await fetch(`${base}/`);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /VPS 库存看板/);
+  const script = await fetch(`${base}/app.js`);
+  assert.equal(script.status, 200);
+  assert.equal((await fetch(`${base}/server.js`)).status, 404, '服务端代码不应作为静态文件暴露');
+});

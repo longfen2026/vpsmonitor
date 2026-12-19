@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>VPS 库存看板</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="masthead">
+      <div class="masthead-brand">
+        <p class="kicker">VPS STOCK LEDGER</p>
+        <h1>VPS 库存看板</h1>
+        <p class="masthead-sub" id="subtitle">正在读取状态…</p>
+      </div>
+      <dl class="counters" id="counters" aria-live="polite">
+        <div class="counter counter-in">
+          <dt>有货</dt>
+          <dd id="counter-in">–</dd>
+        </div>
+        <div class="counter counter-out">
+          <dt>缺货</dt>
+          <dd id="counter-out">–</dd>
+        </div>
+        <div class="counter counter-unknown">
+          <dt>无库存信息</dt>
+          <dd id="counter-unknown">–</dd>
+        </div>
+        <div class="counter counter-error">
+          <dt>异常数据源</dt>
+          <dd id="counter-error">–</dd>
+        </div>
+      </dl>
+      <div class="masthead-live">
+        <span class="live-dot" id="liveDot" data-state="connecting"></span>
+        <span id="liveText">连接中</span>
+      </div>
+    </header>
+
+    <div class="banner" id="banner" hidden></div>
+
+    <div class="toolbar">
+      <div class="filters" role="tablist" aria-label="筛选">
+        <button type="button" role="tab" data-filter="all" aria-selected="true">全部</button>
+        <button type="button" role="tab" data-filter="in_stock" aria-selected="false">有货</button>
+        <button type="button" role="tab" data-filter="error" aria-selected="false">异常</button>
+      </div>
+      <input type="search" id="search" placeholder="搜索套餐或站点" autocomplete="off" spellcheck="false" />
+      <button type="button" class="ghost" id="testNotify">发送测试通知</button>
+    </div>
+
+    <main class="board">
+      <section class="sources" id="sources" aria-label="数据源"></section>
+      <aside class="ledger" aria-label="动态">
+        <div class="ledger-head">
+          <h2>动态</h2>
+          <span class="ledger-rule"></span>
+        </div>
+        <ol id="events"></ol>
+      </aside>
+    </main>
+
+    <div class="gate" id="gate" hidden>
+      <form class="gate-card" id="gateForm">
+        <p class="kicker">TOKEN REQUIRED</p>
+        <h2>需要访问令牌</h2>
+        <p>这个看板设置了 <code>WEB_TOKEN</code>，请输入令牌后查看。</p>
+        <div class="gate-row">
+          <input type="password" id="gateInput" placeholder="访问令牌" autocomplete="off" required />
+          <button type="submit">进入</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="toast" id="toast" hidden></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

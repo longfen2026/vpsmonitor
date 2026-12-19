@@ -1,0 +1,256 @@
+# vpsmonitor
+
+VPS 库存监控：按设定间隔轮询商品页，**库存 > 0 立即推送 Telegram**，自带轻量看板，以 Docker 容器运行。
+
+- 配置驱动：站点、选择器、间隔都写在一份 YAML 里，保存后自动热重载
+- 状态入库（SQLite）：容器重启不会重复通知，持续有货按间隔再提醒
+- 异常可见：页面改版、被拦截、解析不到商品都会在看板和日志里报「异常」，不会误报成有货
+- 镜像无原生依赖，`npm ci` 即可构建
+
+默认配置已内置 **PoloCloud**（14 个带库存数字的分组）和 **VPS.SOY**（全部 7 个商品组）。
+
+## 快速开始（Docker）
+
+```bash
+cp .env.example .env          # 填入 Telegram token 和 chat_id
+docker compose up -d --build
+```
+
+打开 `http://<服务器IP>:8080` 看看板。`./config/config.yaml` 是监控配置，改完保存即生效，不用重启。
+
+| 路径 | 说明 |
+| --- | --- |
+| `./config/` | 配置目录，只读挂进容器 |
+| 具名卷 `vpsmonitor-data` | 状态库，挂在 `/data` |
+| `.env` | 密钥，通过 `${变量名}` 被配置引用 |
+
+### 拿到 Telegram token 和 chat_id
+
+1. 在 Telegram 找 **@BotFather**，发送 `/newbot`，得到 `bot_token`。
+2. `chat_id`：私聊机器人 **@userinfobot** 直接查看；发到群组则先把机器人拉进群，打开 `https://api.telegram.org/bot<token>/getUpdates`，取里面的 `chat.id`（负数）。
+3. 验证链路：
+
+   ```bash
+   docker compose exec vpsmonitor node dist/cli.js notify test
+   ```
+
+4. 国内机器访问不了 Telegram 时，在 `.env` 里设 `TELEGRAM_PROXY=http://host:port`。
+
+### 确认能抓到库存
+
+```bash
+docker compose exec vpsmonitor node dist/cli.js check            # 全部数据源
+docker compose exec vpsmonitor node dist/cli.js check --source vpssoy-sz-hk-ix
+```
+
+输出类似：
+
+```
+✓ PoloCloud · 香港Lite建站VPS  4 项 · 8864ms
+    有货  HKLWEB-2048M                  库存 2                  ¥39.99 CNY
+    缺货  HKLWEB-1024M                  库存 0                  ¥29.99 CNY
+✗ VPS.SOY · 英国 Global  失败: HTTP 403
+```
+
+## 不用 Docker 运行
+
+需要 Node.js ≥ 24：
+
+```bash
+npm install
+npm run build
+npm start            # = node dist/cli.js run
+```
+
+## 它是怎么判断的
+
+一次检查会从页面解析出若干「监控项」，每个监控项按下面的顺序取库存：
+
+1. `quantity` 正则抓到数字 → **≥ `min_stock` 算有货**（负数算缺货，VPS.SOY 的「库存： -3」就是缺货）；
+2. 没有数字：命中 `out_of_stock_selector` 或 `out_of_stock` 文案 → 缺货；命中 `in_stock` 文案 → 有货（数量未知）；
+3. 都没有 → **未知**，只显示不通知。PoloCloud 没开库存控制的套餐就是这种。
+
+整次检查在下面情况记为**异常**，不会当成「缺货」或「有货」：请求失败 / 非 2xx、页面没出现 `expect` 文案、一个监控项都解析不出来、`watch` 一条都没匹配上。
+
+| 事件 | 触发 | 默认是否通知 |
+| --- | --- | --- |
+| 补货 | 缺货 → 有货；首次启动就有货时标题为「当前有货」 | 是（`on_start`、`renotify_after` 可调） |
+| 售罄 | 有货 → 缺货，或在售套餐从页面上消失 | 否（`on_sold_out`） |
+| 监控异常 | 同一数据源连续失败 `error_after` 次 | 是，恢复前只发一次 |
+| 已恢复 | 异常后再次检查成功 | 是 |
+
+去重规则：状态存在 SQLite 里，重启不重发；持续有货每 `renotify_after` 提醒一次；同一数据源同一轮的多个补货合并成一条消息；通知发送失败会在下一轮自动补发。轮询带 ±5% 抖动，同一站点的请求至少间隔 `host_gap`，连续失败时间隔翻倍（上限 10 分钟）。
+
+## 配置
+
+`config/config.yaml`，完整默认值见文件内注释。
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `global.interval` | `60s` | 默认轮询间隔，每个数据源可覆盖；不能小于 `min_interval`（`10s`） |
+| `global.timeout` | `30s` | 单次请求超时。国内访问 PoloCloud 单次要 5~10 秒，别设太短 |
+| `global.concurrency` | `3` | 同时进行的抓取数上限 |
+| `global.host_gap` | `2s` | 同一站点两次请求的最小间隔 |
+| `global.on_start` | `notify` | 首次启动时，本来就有货的套餐是否通知（`silent` 只记录基线） |
+| `global.state_dir` | `./data` | 状态库目录；compose 里设成 `/data` |
+| `notify.min_stock` | `1` | 库存数达到多少算有货 |
+| `notify.renotify_after` | `30m` | 持续有货时的重复提醒间隔，`0` 关闭 |
+| `notify.on_sold_out` | `false` | 售罄是否通知 |
+| `notify.on_error` / `error_after` | `true` / `3` | 连续失败几次告警 |
+| `notifications.telegram` | 未配置 | `bot_token` `chat_id` `proxy`；两个都留空即不启用 |
+| `notifications.webhook[]` | 无 | 通用 JSON POST，见下 |
+| `web.*` | `0.0.0.0:8080` | 看板；`token` 留空则不鉴权。改端口或令牌需重启 |
+
+时间可以写 `30s` / `5m` / `1h` / `500ms`，纯数字按秒计。字符串里的 `${VAR}` 会从环境变量读取，`${VAR:-默认值}` 在变量未设置或为空时用默认值。**正则请用单引号**（`'(\d+)\s*可用'`），双引号里的反斜杠需要转义。
+
+### 取值规则（`type: html`）
+
+| 字段 | 写法 | 说明 |
+| --- | --- | --- |
+| `items.selector` | CSS 选择器 | 匹配每一个套餐卡片 |
+| `items.name` / `id` / `price` / `url` | `选择器` 取文本；`选择器@属性` 取属性；`@属性` 取卡片自身属性 | `id` 缺省用名称 |
+| `items.quantity` | 正则 | 对卡片文本匹配，第一个捕获组作为库存数字 |
+| `items.out_of_stock_selector` | CSS 选择器 | 卡片内命中即缺货 |
+| `items.out_of_stock` / `in_stock` | 正则 | 缺货 / 有货文案 |
+| `expect` | 正则 | 健全性检查：整页文本（含 `<title>`）必须命中 |
+| `watch` | 正则数组 | 只跟踪「id 名称」匹配的套餐 |
+| `headers` / `method` / `body` / `proxy` | | 需要请求头、POST 或代理的站点 |
+
+### 新增一个监控站点
+
+1. **探页面**。把库存文案找出来，顺便得到疑似卡片容器：
+
+   ```bash
+   docker compose exec vpsmonitor node dist/cli.js probe 'https://example.com/store' --match '库存|有货|缺货'
+   ```
+
+   输出每个命中所在的元素路径（由内到外），以及推断出的卡片容器和它内部的库存元素路径：
+
+   ```
+     div.package-qty > div.package-footer.package-side.package-side-right > div.package#product591
+         "0 可用"
+   疑似监控项容器（items.selector 从这里选；缩进行是它内部的库存元素路径）:
+     div.main-grid > div.main-content > div.section.products > div.row.row-eq-height.row-eq-height-sm   （4 张）
+         div.col > div.package#product591 > div.package-footer.package-side.package-side-right > div.package-qty
+   ```
+
+   读法：容器下每张卡片是 `div.package#product<编号>`，库存数字在它里面的 `div.package-qty`。于是 `items.selector` 可以写 `div.package[id^='product']`。
+
+2. **写数据源**。在 `sources` 下加一段，保存后自动生效：
+
+   ```yaml
+   - id: example-vps
+     name: 示例商店 · 香港 VPS
+     type: html
+     url: https://example.com/store
+     expect: '示例商店'
+     interval: 30s
+     items:
+       selector: div.card.cartitem
+       name: h4
+       quantity: '库存[:：]\s*(-?\d+)'
+       price: div.text-right
+   ```
+
+3. **验证**：`check --source example-vps`，能列出套餐和库存数字就完成了。
+
+### JSON 接口（`type: json`）
+
+`items.list` 用 JSONPath 选出套餐数组，其余字段相对每一项求值。以搬瓦工官方目录为例（接口字段经核实，未纳入默认监控）：
+
+```yaml
+- id: bandwagonhost
+  name: 搬瓦工
+  type: json
+  url: https://bwh81.net/order/catalog.json
+  interval: 30s
+  items:
+    list: '$.offers[*]'
+    id: '$.product_id'
+    name: '$.name'
+    available: '$.available'      # 布尔值；有数字库存的站点改用 quantity: '$.stock'
+    url: '$.cart_url'
+```
+
+### 通用 Webhook
+
+默认 POST 一段 JSON：`{ title, text, lines, url, timestamp }`。用 `body` 模板可以改成对方要的格式，`{{title}} {{text}} {{url}} {{timestamp}} {{lines}}` 会被替换成 JSON 编码后的值：
+
+```yaml
+notifications:
+  webhook:
+    - name: feishu
+      url: https://open.feishu.cn/open-apis/bot/v2/hook/xxxx
+      body: '{"msg_type":"text","content":{"text":{{text}}}}'
+```
+
+## 看板与接口
+
+看板：顶部是有货 / 缺货 / 异常计数，下面按站点分卡片，有货的套餐盖「有货」戳并置顶；右侧是事件流；全部通过 SSE 实时刷新。卡片上的「立即检查」可以跳过等待马上查一次。
+
+设置了 `WEB_TOKEN` 后，`/api/*` 需要用以下任一方式携带：`Authorization: Bearer <token>`、`?token=`、Cookie `vpsmonitor_token`。直接访问 `http://host:8080/?token=<token>` 一次，之后浏览器会记住。
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /healthz` | 健康检查，不需要令牌 |
+| `GET /api/status` | 全量状态快照 |
+| `GET /api/events?since=<id>` | SSE：先补发 `id` 之后的事件，再实时推送 |
+| `POST /api/sources/:id/check` | 立即检查，检查中返回 409 |
+| `POST /api/notify/test` | 发送测试通知 |
+
+## CLI
+
+| 命令 | 说明 |
+| --- | --- |
+| `run` | 启动监控（默认命令） |
+| `check [--source ID] [--json]` | 立即检查一轮并打印；不改状态、不发通知 |
+| `probe <URL> [--match 正则] [--selector CSS] [--header "K: V"]` | 探页面，帮助定位选择器 |
+| `notify test` | 发送测试通知 |
+| `validate` | 校验配置并打印摘要 |
+
+通用选项 `--config <路径>`，默认读 `config/config.yaml`（或环境变量 `VPSMONITOR_CONFIG`）。存在 `.env` 时会自动加载。
+
+## 常见问题
+
+**收不到通知**　先跑 `notify test`。`Telegram 401: Unauthorized` 是 token 错；`chat not found` 是 chat_id 错或机器人不在群里；连不上就配 `TELEGRAM_PROXY`。通知失败会记在事件流里（「通知未送达」），下一轮自动补发。
+
+**套餐显示「未知」**　页面上没有库存数字，也没有配置缺货 / 有货文案。PoloCloud 未开库存控制的分组就是这样，这类套餐随时可买，监控意义不大。
+
+**一直显示「异常」**　看卡片上的错误原因：`HTTP 403` 多半是服务器 IP 被站点拦截，可以给该数据源加 `headers`（如 `Referer`）或 `proxy`；`未出现 expect 文案` / `没有匹配到任何监控项` 说明页面改版了，用 `probe` 重新定位选择器。
+
+**改了 `web.port` 或 `web.token`**　需要重启容器；映射端口和健康检查地址要一起改，见 `docker-compose.yml` 里的注释。
+
+**想用宿主机目录存状态**　镜像以非 root（uid 1000）运行，绑定目录要先 `chown 1000:1000`，否则用默认的具名卷即可。
+
+**关闭看板**　`web.enabled: false` 后没有 `/healthz`，需要在 `docker-compose.yml` 里把 `healthcheck` 去掉。
+
+## 已知限制
+
+- 只支持服务端渲染的页面和 JSON 接口；需要无头浏览器（JS 渲染、Cloudflare 挑战）的站点暂不支持，也不做验证码破解。
+- 只读公开页面、不做自动下单。
+- SIGTERM 优雅退出只在 Linux 容器内验证路径上，Windows 本机无法模拟该信号。
+
+## 开发
+
+```
+src/
+  cli.ts  app.ts  log.ts
+  config/        schema.ts（Zod 校验 + 默认值）  loader.ts（YAML、${ENV}、热重载）
+  core/          http.ts  store.ts（node:sqlite）  engine.ts（状态机）  scheduler.ts
+  core/checkers/ html.ts  json.ts
+  notify/        telegram.ts  webhook.ts  service.ts（重试、限速）
+  web/           server.ts（Fastify、SSE、鉴权）
+ui/              看板页面（原生 TS + CSS，esbuild 打包到 dist/ui）
+tests/           node:test；fixtures/ 是两家站点的真实页面样本
+scripts/         build-ui.mjs  capture-fixtures.mjs  healthcheck.mjs
+```
+
+```bash
+npm run typecheck      # 服务端 + 测试 + 前端
+npm test               # 43 个用例，不访问网络
+npm run dev            # 直接跑 TypeScript 源码
+node dist/cli.js check # 实跑所有数据源
+node scripts/capture-fixtures.mjs   # 站点改版后重新抓取测试样本
+```
+
+Node 24 可直接运行 `.ts`，所以开发态不需要构建；发布镜像时用 `tsc` 编译。源码里只用可擦除的 TypeScript 语法（没有 `enum`、参数属性等）。

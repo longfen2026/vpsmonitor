@@ -1,0 +1,159 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Scheduler } from '../src/core/scheduler.ts';
+import type { EventInput, ItemState, SourceState } from '../src/core/types.ts';
+import { makeConfig, tempStore } from './helpers.ts';
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const item = (patch: Partial<ItemState> = {}): ItemState => ({
+  key: 's1::a',
+  sourceId: 's1',
+  itemId: 'a',
+  name: 'A',
+  status: 'in_stock',
+  quantity: 3,
+  price: '¥9',
+  url: 'https://e.com/a',
+  firstSeenAt: 1,
+  lastSeenAt: 2,
+  changedAt: 2,
+  lastNotifiedAt: 2,
+  notifyPending: false,
+  ...patch,
+});
+
+test('Store：监控项、数据源状态、事件的读写与排序', (t) => {
+  const { store } = tempStore(t);
+  assert.equal(store.getItem('s1::a'), undefined);
+
+  store.saveItem(item());
+  assert.deepEqual(store.getItem('s1::a'), item());
+  store.saveItem(item({ name: 'A2', status: 'out_of_stock', quantity: 0, notifyPending: true, lastNotifiedAt: null }));
+  assert.equal(store.getItem('s1::a')?.name, 'A2');
+  assert.equal(store.getItem('s1::a')?.notifyPending, true);
+  assert.equal(store.getItem('s1::a')?.lastNotifiedAt, null);
+  store.saveItem(item({ key: 's2::b', sourceId: 's2', itemId: 'b' }));
+  assert.deepEqual(store.itemsForSource('s1').map((row) => row.key), ['s1::a']);
+  assert.equal(store.allItems().length, 2);
+
+  assert.deepEqual(store.getSource('s1'), {
+    id: 's1', status: 'pending', consecutiveErrors: 0, alertSent: false,
+    lastAttemptAt: null, lastOkAt: null, lastError: null, latencyMs: null,
+  });
+  const state: SourceState = {
+    id: 's1', status: 'error', consecutiveErrors: 2, alertSent: true,
+    lastAttemptAt: 10, lastOkAt: 5, lastError: 'HTTP 500', latencyMs: 7,
+  };
+  store.saveSource(state);
+  assert.deepEqual(store.getSource('s1'), state);
+
+  const input = (patch: Partial<EventInput> = {}): EventInput => ({
+    ts: 1, type: 'restock', sourceId: 's1', itemName: 'A', quantity: 3, message: '补货：A', notified: true, notifyError: null, ...patch,
+  });
+  assert.deepEqual(store.addEvent(input()), { ...input(), id: 1 });
+  store.addEvent(input({ type: 'sold_out', notified: false }));
+  const third = store.addEvent(input({ type: 'source_error', itemName: null, quantity: null }));
+  assert.equal(third.id, 3);
+  assert.deepEqual(store.eventsSince(0).map((event) => event.id), [1, 2, 3], '按 id 升序，便于补发');
+  assert.deepEqual(store.eventsSince(1).map((event) => event.id), [2, 3]);
+  assert.deepEqual(store.eventsSince(0, 2).map((event) => event.id), [2, 3], 'limit 作用于最近的事件');
+  assert.deepEqual(store.recentEvents(2).map((event) => event.id), [3, 2]);
+  assert.equal(store.recentEvents()[0]?.itemName, null);
+  store.pruneEvents(1);
+  assert.deepEqual(store.recentEvents().map((event) => event.id), [3]);
+});
+
+test('Scheduler：按间隔循环，同主机请求自动错开', async (t) => {
+  const config = makeConfig({
+    global: { min_interval: '5ms', host_gap: '60ms', concurrency: 3 },
+    sources: [
+      { id: 'a', name: 'A', type: 'html', url: 'https://h1.com/a', interval: '20ms', items: { selector: '.i', name: '.n' } },
+      { id: 'b', name: 'B', type: 'html', url: 'https://h1.com/b', interval: '20ms', items: { selector: '.i', name: '.n' } },
+      { id: 'c', name: 'C', type: 'html', url: 'https://h2.com/c', interval: '20ms', items: { selector: '.i', name: '.n' } },
+    ],
+  });
+  const calls: Array<{ id: string; at: number }> = [];
+  const cycles: string[] = [];
+  const scheduler = new Scheduler({
+    getSources: () => config.sources,
+    getConfig: () => config,
+    execute: async (source) => {
+      calls.push({ id: source.id, at: Date.now() });
+      return 'ok';
+    },
+    onCycle: (id) => cycles.push(id),
+  });
+  t.after(() => scheduler.stop());
+  scheduler.start();
+  // 同主机两个源按 host_gap=60ms 交替。轮询到各跑满 4 次为止，避免机器负载高时固定等待不够
+  const times = (id: string) => calls.filter((call) => call.id === id).map((call) => call.at);
+  await until(() => ['a', 'b', 'c'].every((id) => times(id).length >= 4), 5000);
+  await scheduler.stop();
+
+  for (const id of ['a', 'b', 'c']) assert.ok(times(id).length >= 4, `${id} 应执行至少 4 次，实际 ${times(id).length}`);
+  const sameHost = times('a').concat(times('b')).sort((x, y) => x - y);
+  assert.ok(sameHost.length >= 8);
+  for (let i = 1; i < sameHost.length; i += 1) {
+    assert.ok((sameHost[i] ?? 0) - (sameHost[i - 1] ?? 0) >= 50, `同主机请求间隔应接近 host_gap=60ms`);
+  }
+  assert.equal(cycles.length, calls.length);
+  assert.equal(scheduler.status('a'), undefined, '停止后不再有循环状态');
+});
+
+test('Scheduler：连续失败按指数退避，trigger 立即执行，sync 增删数据源', async (t) => {
+  let config = makeConfig({
+    global: { min_interval: '5ms', host_gap: '1ms' },
+    sources: [
+      { id: 'bad', name: 'Bad', type: 'html', url: 'https://h.com/bad', interval: '40ms', items: { selector: '.i', name: '.n' } },
+      { id: 'good', name: 'Good', type: 'html', url: 'https://h.com/good', interval: '40ms', items: { selector: '.i', name: '.n' } },
+      { id: 'slow', name: 'Slow', type: 'html', url: 'https://h.com/slow', interval: '30s', items: { selector: '.i', name: '.n' } },
+    ],
+  });
+  const calls: Record<string, number> = { bad: 0, good: 0 };
+  const scheduler = new Scheduler({
+    getSources: () => config.sources,
+    getConfig: () => config,
+    execute: async (source) => {
+      calls[source.id] = (calls[source.id] ?? 0) + 1;
+      return source.id === 'bad' ? 'error' : 'ok';
+    },
+    random: () => 0.5,
+  });
+  t.after(() => scheduler.stop());
+  scheduler.start();
+  // bad 的间隔 40 → 80 → 160 → 320ms，第 4 次最早在 560ms；等到那时 good（固定 40ms）应已跑了好几倍
+  await until(() => (calls.bad ?? 0) >= 4, 6000);
+  const badRuns = calls.bad ?? 0;
+  assert.ok(badRuns >= 4, `bad 应至少跑到第 4 次，实际 ${badRuns}`);
+  assert.ok((calls.good ?? 0) >= badRuns * 2.5, `good 应明显多于退避中的 bad：good=${calls.good} bad=${badRuns}`);
+  assert.equal(scheduler.status('bad')?.failures, badRuns, '每次都失败，失败数等于执行数');
+  assert.equal(calls.slow, 1, '30s 间隔的源此时只跑过第一次');
+
+  assert.equal(scheduler.trigger('slow'), true);
+  await until(() => (calls.slow ?? 0) >= 2, 1500);
+  assert.equal(calls.slow, 2, 'trigger 后应立即多跑一次');
+  assert.equal(scheduler.trigger('missing'), false);
+
+  config = makeConfig({
+    global: { min_interval: '5ms', host_gap: '1ms' },
+    sources: [{ id: 'new', name: 'New', type: 'html', url: 'https://h.com/new', interval: '20ms', items: { selector: '.i', name: '.n' } }],
+  });
+  scheduler.sync();
+  await until(() => (calls.new ?? 0) >= 4, 3000);
+  assert.equal(scheduler.status('bad'), undefined, '被删除的源应停止');
+  assert.ok((calls.new ?? 0) >= 4, '新增的源应开始轮询');
+  const again = calls.new ?? 0;
+  await scheduler.stop();
+  await sleep(80);
+  assert.equal(calls.new, again, 'stop 后不再执行');
+});
+
+/** 轮询直到条件成立；超时抛错。时序类测试用它代替固定等待。 */
+async function until(condition: () => boolean, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`等待 ${timeoutMs}ms 后条件仍未成立`);
+    await sleep(10);
+  }
+}

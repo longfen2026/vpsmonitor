@@ -1,0 +1,196 @@
+import type { Config, Source } from '../config/schema.ts';
+import { log } from '../log.ts';
+import { AbortError, isAbort, Semaphore, sleep } from './async.ts';
+
+export interface SchedulerDeps {
+  getSources: () => Source[];
+  getConfig: () => Config;
+  /** 执行一次检查；返回 'error' 时调度器按指数退避拉长下一轮间隔。停止时通过 signal 取消在途请求。 */
+  execute: (source: Source, signal: AbortSignal) => Promise<'ok' | 'error'>;
+  /** 每轮检查结束后回调，用于看板刷新 */
+  onCycle?: (sourceId: string) => void;
+  now?: () => number;
+  random?: () => number;
+}
+
+export interface LoopStatus {
+  nextRunAt: number;
+  running: boolean;
+  /** 连续失败次数，决定退避倍数 */
+  failures: number;
+}
+
+interface Loop {
+  source: Source;
+  abort: AbortController;
+  done: Promise<void>;
+  failures: number;
+  nextRunAt: number;
+  running: boolean;
+  wake: (() => void) | undefined;
+}
+
+const MAX_BACKOFF_MS = 10 * 60_000;
+
+/**
+ * 每个数据源一个独立循环。全局并发有上限，同一主机的请求自动错开 host_gap，
+ * 连续失败时间隔翻倍（上限 10 分钟）。启动时同主机的源会在前几轮自然错开。
+ */
+export class Scheduler {
+  private readonly deps: SchedulerDeps;
+  private readonly loops = new Map<string, Loop>();
+  private readonly semaphore: Semaphore;
+  private readonly hostLastRequest = new Map<string, number>();
+  private readonly now: () => number;
+  private readonly random: () => number;
+  private stopping = false;
+
+  constructor(deps: SchedulerDeps) {
+    this.deps = deps;
+    this.now = deps.now ?? Date.now;
+    this.random = deps.random ?? Math.random;
+    this.semaphore = new Semaphore(deps.getConfig().global.concurrency);
+  }
+
+  start(): void {
+    this.stopping = false;
+    this.sync();
+  }
+
+  /** 配置热重载后调用：新增的源启动，删掉的源停止，配置变了的源按新配置重启。 */
+  sync(): void {
+    this.semaphore.setLimit(this.deps.getConfig().global.concurrency);
+    const wanted = new Map(this.deps.getSources().map((source) => [source.id, source]));
+    for (const id of [...this.loops.keys()]) {
+      if (!wanted.has(id)) void this.stopLoop(id);
+    }
+    for (const source of wanted.values()) {
+      const existing = this.loops.get(source.id);
+      if (existing) {
+        if (JSON.stringify(existing.source) === JSON.stringify(source)) continue;
+        void this.stopLoop(source.id);
+      }
+      if (!this.stopping) this.startLoop(source);
+    }
+  }
+
+  /** 让某个源立即检查一轮；正在检查中则忽略。返回是否已触发。 */
+  trigger(sourceId: string): boolean {
+    const loop = this.loops.get(sourceId);
+    if (!loop || loop.running || this.stopping) return false;
+    const wake = loop.wake;
+    if (!wake) return false;
+    wake();
+    return true;
+  }
+
+  status(sourceId: string): LoopStatus | undefined {
+    const loop = this.loops.get(sourceId);
+    if (!loop) return undefined;
+    return { nextRunAt: loop.nextRunAt, running: loop.running, failures: loop.failures };
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    const pending = [...this.loops.keys()].map((id) => this.stopLoop(id));
+    await Promise.all(pending);
+  }
+
+  private startLoop(source: Source): void {
+    const loop: Loop = {
+      source,
+      abort: new AbortController(),
+      done: Promise.resolve(),
+      failures: 0,
+      nextRunAt: this.now(),
+      running: false,
+      wake: undefined,
+    };
+    loop.done = this.run(loop);
+    this.loops.set(source.id, loop);
+  }
+
+  private async stopLoop(sourceId: string): Promise<void> {
+    const loop = this.loops.get(sourceId);
+    if (!loop) return;
+    this.loops.delete(sourceId);
+    loop.abort.abort();
+    await loop.done;
+  }
+
+  private async run(loop: Loop): Promise<void> {
+    const { signal } = loop.abort;
+    while (!signal.aborted) {
+      loop.running = true;
+      let outcome: 'ok' | 'error' = 'ok';
+      try {
+        await this.respectHostGap(loop.source, signal);
+        await this.semaphore.acquire(signal);
+        try {
+          outcome = await this.deps.execute(loop.source, signal);
+        } finally {
+          this.semaphore.release();
+        }
+      } catch (err) {
+        if (isAbort(err)) break;
+        // execute 自身不该抛错；真抛了也不能让循环死掉
+        log.error(`检查过程异常 ${loop.source.name}: ${err instanceof Error ? err.message : String(err)}`);
+        outcome = 'error';
+      }
+      loop.failures = outcome === 'ok' ? 0 : loop.failures + 1;
+      loop.running = false;
+      loop.nextRunAt = this.now() + this.delayFor(loop);
+      this.deps.onCycle?.(loop.source.id);
+      // 检查期间收到停止信号的话，abort 事件已经发过，waitUntil 等不到它，这里直接退出
+      if (signal.aborted) break;
+      try {
+        await this.waitUntil(loop, loop.nextRunAt, signal);
+      } catch (err) {
+        if (isAbort(err)) break;
+        throw err;
+      }
+    }
+    loop.running = false;
+  }
+
+  /** 失败退避后的间隔（含 ±5% 抖动），不低于配置的间隔。 */
+  private delayFor(loop: Loop): number {
+    const base = loop.source.interval ?? this.deps.getConfig().global.interval;
+    const backoff = Math.min(base * 2 ** Math.min(loop.failures, 4), MAX_BACKOFF_MS);
+    return Math.round(Math.max(backoff, base) * (0.95 + this.random() * 0.1));
+  }
+
+  /** 同一主机两次请求至少间隔 host_gap；多个源同时启动时在这里排队错开。 */
+  private async respectHostGap(source: Source, signal: AbortSignal): Promise<void> {
+    const host = new URL(source.url).host;
+    const gap = this.deps.getConfig().global.host_gap;
+    while (!signal.aborted) {
+      const waitMs = (this.hostLastRequest.get(host) ?? 0) + gap - this.now();
+      if (waitMs <= 0) {
+        this.hostLastRequest.set(host, this.now());
+        return;
+      }
+      await sleep(waitMs, signal);
+    }
+    throw new AbortError();
+  }
+
+  private waitUntil(loop: Loop, at: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        loop.wake = undefined;
+        resolve();
+      };
+      const onAbort = () => {
+        clearTimeout(timer);
+        loop.wake = undefined;
+        reject(new AbortError());
+      };
+      const timer = setTimeout(finish, Math.max(0, at - this.now()));
+      loop.wake = finish;
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+}

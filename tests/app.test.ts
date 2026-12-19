@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { App } from '../src/app.ts';
+import { rmDir } from './helpers.ts';
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 轮询直到条件成立；超时抛错。时序类断言用它代替固定等待，机器负载高时也稳定。 */
+async function until(condition: () => boolean, what: string, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`等待 ${timeoutMs}ms 后仍未成立：${what}`);
+    await sleep(20);
+  }
+}
+
+const page = (planA: number | null): string =>
+  `<html><head><title>测试商店 - Demo</title></head><body>
+    <div class="item"><span class="n">PLAN-A</span>${planA !== null ? `<span class="q">qty ${planA}</span>` : ''}</div>
+    <div class="item"><span class="n">PLAN-B</span><span class="q">qty 0</span></div>
+  </body></html>`;
+
+function yaml(stateDir: string, port: number, extraSource = ''): string {
+  return `
+web:
+  enabled: false
+global:
+  interval: 60ms
+  min_interval: 20ms
+  host_gap: 10ms
+  state_dir: ${stateDir}
+  on_start: notify
+notify:
+  renotify_after: 0s
+  error_after: 2
+sources:
+  - id: local
+    name: 本地商店
+    type: html
+    url: http://127.0.0.1:${port}/
+    expect: 测试商店
+    items:
+      selector: .item
+      name: .n
+      quantity: 'qty (\\d+)'
+${extraSource}`;
+}
+
+test('App 端到端：本地页面 → 调度 → 状态机 → 事件 → 热重载', async (t: TestContext) => {
+  let body = page(3);
+  let status = 200;
+  let hits = 0;
+  const server = http.createServer((_req, res) => {
+    hits += 1;
+    res.statusCode = status;
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(body);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'vpsmonitor-test-')).replace(/\\/g, '/');
+  const configPath = path.join(dir, 'config.yaml');
+  writeFileSync(configPath, yaml(dir, port));
+  const app = new App({ configPath, env: {} });
+  t.after(async () => {
+    await app.stop();
+    rmDir(dir);
+  });
+  await app.start();
+  const events = () => app.store.recentEvents(50).reverse().map((event) => [event.type, event.notified] as const);
+  const types = () => events().map(([type]) => type);
+  const firstSource = () => app.snapshot().sources[0];
+
+  await until(() => firstSource()?.status === 'ok' && app.snapshot().items.length === 2, '首轮检查完成');
+  let snap = app.snapshot();
+  assert.equal(snap.configError, null);
+  assert.equal(snap.sources.length, 1);
+  assert.equal(snap.sources[0]?.nextRunAt !== null, true);
+  assert.deepEqual(snap.items.map((item) => [item.name, item.status, item.quantity, item.stale]), [
+    ['PLAN-A', 'in_stock', 3, false],
+    ['PLAN-B', 'out_of_stock', 0, false],
+  ]);
+  assert.equal(snap.summary.inStock, 1);
+  assert.deepEqual(snap.settings.notifiers, []);
+  assert.deepEqual(events(), [['restock', false]], '未配置通知渠道：事件照记，但标记未送达');
+
+  body = page(0);
+  await until(() => app.snapshot().items[0]?.status === 'out_of_stock' && types().includes('sold_out'), '售罄被记录');
+  assert.deepEqual(types(), ['restock', 'sold_out']);
+
+  body = page(5);
+  await until(() => app.snapshot().items[0]?.quantity === 5 && types().filter((type) => type === 'restock').length === 2, '补货被记录');
+
+  status = 503;
+  await until(() => (firstSource()?.consecutiveErrors ?? 0) >= 2 && types().includes('source_error'), '连续失败后告警', 6000);
+  snap = app.snapshot();
+  assert.equal(snap.sources[0]?.status, 'error');
+  assert.equal(snap.sources[0]?.lastError, 'HTTP 503');
+  assert.equal(snap.summary.sourcesError, 1);
+  assert.equal(types().filter((type) => type === 'source_error').length, 1, '恢复前只告警一次');
+  const badHits = hits;
+
+  status = 200;
+  body = page(0);
+  await until(() => firstSource()?.status === 'ok' && types().includes('source_recovered'), '恢复');
+  // 恢复时页面已是缺货，所以此前在售的 PLAN-A 被记为售罄
+  assert.deepEqual(
+    types().slice(types().indexOf('source_error')),
+    ['source_error', 'source_recovered', 'sold_out'],
+  );
+
+  // 热重载：新增一个数据源
+  writeFileSync(
+    configPath,
+    yaml(dir, port, `  - id: second\n    name: 第二个商店\n    type: html\n    url: http://127.0.0.1:${port}/other\n    expect: 测试商店\n    items: { selector: .item, name: .n, quantity: 'qty (\\d+)' }\n`),
+  );
+  await until(
+    () => app.snapshot().sources.length === 2 && app.snapshot().sources[1]?.status === 'ok',
+    '新增数据源生效并完成首轮检查',
+  );
+  snap = app.snapshot();
+  assert.equal(snap.configError, null);
+  assert.deepEqual(snap.sources.map((source) => source.id), ['local', 'second']);
+  assert.deepEqual(snap.items.filter((item) => item.sourceId === 'second').map((item) => item.name), ['PLAN-A', 'PLAN-B']);
+
+  // 非法配置：沿用上一份有效配置并上报错误
+  writeFileSync(configPath, 'sources: [ { id: "broken" ');
+  await until(() => app.snapshot().configError !== null, '配置错误被上报');
+  snap = app.snapshot();
+  assert.equal(snap.sources.length, 2, '非法配置不应影响正在运行的数据源');
+  assert.ok(hits > badHits + 4, `应有持续轮询，实际请求 ${hits} 次`);
+
+  await app.stop();
+  // 停止瞬间已在途的请求可能在服务端稍后才落地，先等它落下，再确认请求数不再增长
+  await sleep(150);
+  const hitsAfterStop = hits;
+  await sleep(300);
+  assert.equal(hits, hitsAfterStop, 'stop 后不再轮询');
+  await app.stop();
+});
