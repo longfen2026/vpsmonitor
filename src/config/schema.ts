@@ -49,6 +49,8 @@ const notifyOverrides = z.object({
 const sourceCommon = {
   id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/, 'id 只能包含字母、数字、- 和 _'),
   name: z.string().min(1),
+  /** 厂商名，看板按它分区；不写则取 name 里 “厂商 · 分组” 的厂商部分 */
+  vendor: z.string().min(1).optional(),
   url: z.url({ protocol: /^https?$/ }),
   method: z.enum(['GET', 'POST']).default('GET'),
   headers: httpHeaders.optional(),
@@ -219,4 +221,9 @@ export function parseConfig(raw: unknown): Config {
     throw err;
   }
   return config;
+}
+
+/** 数据源所属的厂商：优先用 vendor，否则取 name 里 “厂商 · 分组” 的厂商部分，都没有就用整个 name。 */
+export function vendorOf(source: Pick<Source, 'name' | 'vendor'>): string {
+  return source.vendor ?? source.name.split(' · ')[0]?.trim() ?? source.name;
 }

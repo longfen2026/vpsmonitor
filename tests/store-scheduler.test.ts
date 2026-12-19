@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { Scheduler } from '../src/core/scheduler.ts';
+import { Store } from '../src/core/store.ts';
 import type { EventInput, ItemState, SourceState } from '../src/core/types.ts';
-import { makeConfig, tempStore } from './helpers.ts';
+import { makeConfig, tempDir, tempStore } from './helpers.ts';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -20,6 +23,7 @@ const item = (patch: Partial<ItemState> = {}): ItemState => ({
   changedAt: 2,
   lastNotifiedAt: 2,
   notifyPending: false,
+  monitored: false,
   ...patch,
 });
 
@@ -62,6 +66,57 @@ test('Store：监控项、数据源状态、事件的读写与排序', (t) => {
   assert.equal(store.recentEvents()[0]?.itemName, null);
   store.pruneEvents(1);
   assert.deepEqual(store.recentEvents().map((event) => event.id), [3]);
+});
+
+test('Store：monitored 只在入库时写入，之后由 setMonitored 批量改', (t) => {
+  const { store } = tempStore(t);
+  store.saveItem(item({ key: 's1::a', monitored: true }));
+  store.saveItem(item({ key: 's1::b' }));
+  assert.equal(store.getItem('s1::a')?.monitored, true);
+  assert.equal(store.getItem('s1::b')?.monitored, false);
+
+  // 检查流程每轮都会 saveItem，不能把用户的勾选覆盖掉
+  store.saveItem(item({ key: 's1::a', monitored: false, lastSeenAt: 3 }));
+  assert.equal(store.getItem('s1::a')?.monitored, true, '更新已有行时不改 monitored');
+  assert.equal(store.getItem('s1::a')?.lastSeenAt, 3);
+
+  assert.equal(store.setMonitored(['s1::a', 's1::b', 's1::nope'], true), 1, '只算真正改动的行');
+  assert.equal(store.getItem('s1::b')?.monitored, true);
+  assert.equal(store.setMonitored(['s1::a', 's1::b'], false), 2);
+  assert.deepEqual(store.allItems().map((row) => row.monitored), [false, false]);
+  assert.equal(store.setMonitored([], true), 0);
+});
+
+test('Store：旧版本状态库（没有 monitored 列）打开时自动补列，默认都不监控', (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'old.db');
+  const old = new DatabaseSync(file);
+  old.exec(`
+    CREATE TABLE item_state (
+      key TEXT PRIMARY KEY, source_id TEXT NOT NULL, item_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL,
+      quantity INTEGER, price TEXT, url TEXT, first_seen_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL,
+      changed_at INTEGER NOT NULL, last_notified_at INTEGER, notify_pending INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO item_state VALUES ('s1::a', 's1', 'a', 'A', 'in_stock', 3, '¥9', 'https://e.com/a', 1, 2, 2, 2, 0);
+  `);
+  old.close();
+
+  const store = new Store(path.join(dir, 'old.db'));
+  t.after(() => {
+    try {
+      store.close();
+    } catch {
+      // 测试体里已经关过
+    }
+  });
+  assert.deepEqual(store.getItem('s1::a'), item());
+  store.saveItem(item({ key: 's1::b', sourceId: 's1', itemId: 'b', name: 'B' }));
+  assert.equal(store.setMonitored(['s1::a'], true), 1);
+  assert.deepEqual(store.allItems().map((row) => [row.key, row.monitored]), [
+    ['s1::a', true],
+    ['s1::b', false],
+  ]);
+  store.close();
 });
 
 test('Scheduler：按间隔循环，同主机请求自动错开', async (t) => {

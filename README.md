@@ -1,13 +1,14 @@
 # vpsmonitor
 
-VPS 库存监控：按设定间隔轮询商品页，**库存 > 0 立即推送 Telegram**，自带轻量看板，以 Docker 容器运行。
+VPS 库存监控：按设定间隔轮询商品页，**选中的套餐库存 > 0 立即推送 Telegram**，自带轻量看板，以 Docker 容器运行。
 
 - 配置驱动：站点、选择器、间隔都写在一份 YAML 里，保存后自动热重载
-- 状态入库（SQLite）：容器重启不会重复通知，持续有货按间隔再提醒
+- 在看板上挑套餐：按厂商分区列出两家商店的全部商品，勾选哪些要盯；**默认都不监控**
+- 状态入库（SQLite）：勾选和监控状态在容器重启后保留，不会重复通知，持续有货按间隔再提醒
 - 异常可见：页面改版、被拦截、解析不到商品都会在看板和日志里报「异常」，不会误报成有货
 - 镜像无原生依赖，`npm ci` 即可构建
 
-默认配置已内置 **PoloCloud**（14 个带库存数字的分组）和 **VPS.SOY**（全部 7 个商品组）。
+默认配置已内置 **PoloCloud**（全部 27 个分组）和 **VPS.SOY**（全部 7 个商品组），共 202 个套餐。其中 PoloCloud 有 13 个分组目前没开库存控制、页面没有库存数字，每 5 分钟查一次；其余每分钟一次。
 
 ## 快速开始（Docker）
 
@@ -16,12 +17,12 @@ cp .env.example .env          # 填入 Telegram token 和 chat_id
 docker compose up -d --build
 ```
 
-打开 `http://<服务器IP>:8080` 看看板。`./config/config.yaml` 是监控配置，改完保存即生效，不用重启。
+打开 `http://<服务器IP>:8080` 看看板：按厂商分区 → 分组 → 套餐，勾选套餐左侧的方框（或点分组、厂商右侧的「全部监控」），选中的套餐有货时才会推送通知。`./config/config.yaml` 是监控配置，改完保存即生效，不用重启。
 
 | 路径 | 说明 |
 | --- | --- |
 | `./config/` | 配置目录，只读挂进容器 |
-| 具名卷 `vpsmonitor-data` | 状态库，挂在 `/data` |
+| 具名卷 `vpsmonitor-data` | 状态库（监控状态、勾选、事件），挂在 `/data` |
 | `.env` | 密钥，通过 `${变量名}` 被配置引用 |
 
 ### 拿到 Telegram token 和 chat_id
@@ -70,14 +71,17 @@ npm start            # = node dist/cli.js run
 2. 没有数字：命中 `out_of_stock_selector` 或 `out_of_stock` 文案 → 缺货；命中 `in_stock` 文案 → 有货（数量未知）；
 3. 都没有 → **未知**，只显示不通知。PoloCloud 没开库存控制的套餐就是这种。
 
-整次检查在下面情况记为**异常**，不会当成「缺货」或「有货」：请求失败 / 非 2xx、页面没出现 `expect` 文案、一个监控项都解析不出来、`watch` 一条都没匹配上。
+页面上的所有套餐都会入库并显示在看板上，但只有**选中监控**的套餐才会产生补货 / 售罄事件和通知；没选中的只更新库存，供你挑选。
+
+整次检查在下面情况记为**异常**，不会当成「缺货」或「有货」：请求失败 / 非 2xx、页面没出现 `expect` 文案、一个监控项都解析不出来。
 
 | 事件 | 触发 | 默认是否通知 |
 | --- | --- | --- |
-| 补货 | 缺货 → 有货；首次启动就有货时标题为「当前有货」 | 是（`on_start`、`renotify_after` 可调） |
-| 售罄 | 有货 → 缺货，或在售套餐从页面上消失 | 否（`on_sold_out`） |
+| 补货 | 选中的套餐从缺货 → 有货；被预选的套餐第一次出现就有货时标题为「当前有货」 | 是（`on_start`、`renotify_after` 可调） |
+| 售罄 | 选中的套餐从有货 → 缺货，或在售套餐从页面上消失 | 否（`on_sold_out`） |
 | 监控异常 | 同一数据源连续失败 `error_after` 次 | 是，恢复前只发一次 |
 | 已恢复 | 异常后再次检查成功 | 是 |
+| 开始 / 取消监控 | 在看板上勾选、取消勾选 | 否，只记入动态 |
 
 去重规则：状态存在 SQLite 里，重启不重发；持续有货每 `renotify_after` 提醒一次；同一数据源同一轮的多个补货合并成一条消息；通知发送失败会在下一轮自动补发。轮询带 ±5% 抖动，同一站点的请求至少间隔 `host_gap`，连续失败时间隔翻倍（上限 10 分钟）。
 
@@ -91,7 +95,7 @@ npm start            # = node dist/cli.js run
 | `global.timeout` | `30s` | 单次请求超时。国内访问 PoloCloud 单次要 5~10 秒，别设太短 |
 | `global.concurrency` | `3` | 同时进行的抓取数上限 |
 | `global.host_gap` | `2s` | 同一站点两次请求的最小间隔 |
-| `global.on_start` | `notify` | 首次启动时，本来就有货的套餐是否通知（`silent` 只记录基线） |
+| `global.on_start` | `notify` | 被 `watch` 预选的套餐第一次出现就有货时是否通知（`silent` 只记录基线） |
 | `global.state_dir` | `./data` | 状态库目录；compose 里设成 `/data` |
 | `notify.min_stock` | `1` | 库存数达到多少算有货 |
 | `notify.renotify_after` | `30m` | 持续有货时的重复提醒间隔，`0` 关闭 |
@@ -113,7 +117,8 @@ npm start            # = node dist/cli.js run
 | `items.out_of_stock_selector` | CSS 选择器 | 卡片内命中即缺货 |
 | `items.out_of_stock` / `in_stock` | 正则 | 缺货 / 有货文案 |
 | `expect` | 正则 | 健全性检查：整页文本（含 `<title>`）必须命中 |
-| `watch` | 正则数组 | 只跟踪「id 名称」匹配的套餐 |
+| `vendor` | 字符串 | 厂商名，看板按它分区。不写则取 `name` 里「厂商 · 分组」的厂商部分 |
+| `watch` | 正则数组 | 预选：第一次发现「id 名称」匹配的套餐时自动设为监控，之后以看板勾选为准。不开看板时靠它指定监控哪些套餐 |
 | `headers` / `method` / `body` / `proxy` | | 需要请求头、POST 或代理的站点 |
 
 ### 新增一个监控站点
@@ -141,6 +146,7 @@ npm start            # = node dist/cli.js run
    ```yaml
    - id: example-vps
      name: 示例商店 · 香港 VPS
+     vendor: 示例商店        # 看板分区用的厂商名；name 已是「厂商 · 分组」写法时可省略
      type: html
      url: https://example.com/store
      expect: '示例商店'
@@ -153,6 +159,7 @@ npm start            # = node dist/cli.js run
    ```
 
 3. **验证**：`check --source example-vps`，能列出套餐和库存数字就完成了。
+4. **选套餐**：看板上刷新出这个分组后，勾选要盯的套餐。新发现的套餐默认都不监控。
 
 ### JSON 接口（`type: json`）
 
@@ -186,15 +193,22 @@ notifications:
 
 ## 看板与接口
 
-看板：顶部是有货 / 缺货 / 异常计数，下面按站点分卡片，有货的套餐盖「有货」戳并置顶；右侧是事件流；全部通过 SSE 实时刷新。卡片上的「立即检查」可以跳过等待马上查一次。
+看板按**厂商 → 分组 → 套餐**三级组织：顶部是监控中 / 有货 / 缺货 / 异常计数；每个厂商一个区块，下面是它的商品分组；右侧是事件流。全部通过 SSE 实时刷新。
+
+- **选择监控**：每个套餐左侧有勾选框，分组和厂商右侧有「全部监控 / 取消」。勾选结果存在状态库里，重启不丢；没有任何套餐被选中时，看板顶部会提示。
+- **默认不监控**：新发现的套餐只是列出来。选中时已经有货的不会立刻通知，等它缺货后再补货才提醒。
+- **折叠**：有监控项、有现货或出错的分组默认展开，其余折叠成一行（显示套餐数和监控数），点一下展开。
+- **筛选与搜索**：`监控中` / `有货` / `异常` 三个页签，搜索框匹配套餐、分组和厂商。
+- 分组上的「立即检查」可以跳过等待马上查一次。
 
 设置了 `WEB_TOKEN` 后，`/api/*` 需要用以下任一方式携带：`Authorization: Bearer <token>`、`?token=`、Cookie `vpsmonitor_token`。直接访问 `http://host:8080/?token=<token>` 一次，之后浏览器会记住。
 
 | 接口 | 说明 |
 | --- | --- |
 | `GET /healthz` | 健康检查，不需要令牌 |
-| `GET /api/status` | 全量状态快照 |
+| `GET /api/status` | 全量状态快照：数据源（含 `vendor`、各状态计数）、套餐（含 `monitored`）、汇总 |
 | `GET /api/events?since=<id>` | SSE：先补发 `id` 之后的事件，再实时推送 |
+| `POST /api/items/monitor` | 选中 / 取消监控：`{ "keys": ["数据源id::套餐id"], "monitored": true }`，返回 `{ "updated": n }` |
 | `POST /api/sources/:id/check` | 立即检查，检查中返回 409 |
 | `POST /api/notify/test` | 发送测试通知 |
 
@@ -212,11 +226,15 @@ notifications:
 
 ## 常见问题
 
-**收不到通知**　先跑 `notify test`。`Telegram 401: Unauthorized` 是 token 错；`chat not found` 是 chat_id 错或机器人不在群里；连不上就配 `TELEGRAM_PROXY`。通知失败会记在事件流里（「通知未送达」），下一轮自动补发。
+**收不到通知**　先确认两件事：看板顶部「监控中」不为 0（默认什么都不监控，要先勾选），再跑 `notify test`。`Telegram 401: Unauthorized` 是 token 错；`chat not found` 是 chat_id 错或机器人不在群里；连不上就配 `TELEGRAM_PROXY`。通知失败会记在事件流里（「通知未送达」），下一轮自动补发。
 
-**套餐显示「未知」**　页面上没有库存数字，也没有配置缺货 / 有货文案。PoloCloud 未开库存控制的分组就是这样，这类套餐随时可买，监控意义不大。
+**勾选时有货的套餐没收到通知**　这是有意的：你刚在看板上看到它有货。它缺货之后再补货时才会提醒。
 
-**一直显示「异常」**　看卡片上的错误原因：`HTTP 403` 多半是服务器 IP 被站点拦截，可以给该数据源加 `headers`（如 `Referer`）或 `proxy`；`未出现 expect 文案` / `没有匹配到任何监控项` 说明页面改版了，用 `probe` 重新定位选择器。
+**套餐显示「未知」**　页面上没有库存数字，也没有配置缺货 / 有货文案。PoloCloud 未开库存控制的分组就是这样，这类套餐随时可买。可以勾选，但要等站方开始限量（页面出现库存数字或下架）后才会有动静。
+
+**一直显示「异常」**　看分组上的错误原因：`HTTP 403` 多半是服务器 IP 被站点拦截，可以给该数据源加 `headers`（如 `Referer`）或 `proxy`；`未出现 expect 文案` / `没有匹配到任何监控项` 说明页面改版了，用 `probe` 重新定位选择器。
+
+**不开看板时怎么指定监控哪些套餐**　`web.enabled: false` 就没有地方勾选，给数据源加 `watch` 正则数组，匹配的套餐第一次出现时自动设为监控；也可以直接调 `POST /api/items/monitor`。
 
 **改了 `web.port` 或 `web.token`**　需要重启容器；映射端口和健康检查地址要一起改，见 `docker-compose.yml` 里的注释。
 
@@ -247,7 +265,7 @@ scripts/         build-ui.mjs  capture-fixtures.mjs  healthcheck.mjs
 
 ```bash
 npm run typecheck      # 服务端 + 测试 + 前端
-npm test               # 43 个用例，不访问网络
+npm test               # 53 个用例，不访问网络
 npm run dev            # 直接跑 TypeScript 源码
 node dist/cli.js check # 实跑所有数据源
 node scripts/capture-fixtures.mjs   # 站点改版后重新抓取测试样本

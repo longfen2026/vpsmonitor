@@ -19,6 +19,8 @@ export interface WebDeps {
   onStatus: (listener: () => void) => () => void;
   trigger: (sourceId: string) => boolean;
   hasSource: (sourceId: string) => boolean;
+  /** 看板勾选：选中 / 取消监控一批套餐（key 为 "sourceId::itemId"），返回改动数量 */
+  setMonitored: (keys: string[], monitored: boolean) => number;
   testNotify: () => Promise<SendOutcome>;
   host: string;
   port: number;
@@ -30,6 +32,8 @@ export interface WebDeps {
 const UI_DIR = fileURLToPath(new URL('../../dist/ui/', import.meta.url));
 const TOKEN_COOKIE = 'vpsmonitor_token';
 const HEARTBEAT_MS = 20_000;
+/** 一次勾选请求最多涉及的套餐数，防误用 */
+const MAX_MONITOR_KEYS = 2000;
 
 function sameSecret(provided: string, expected: string): boolean {
   const a = Buffer.from(provided);
@@ -136,6 +140,21 @@ export class WebServer {
       if (!this.deps.hasSource(id)) return reply.code(404).send({ error: 'unknown source' });
       const started = this.deps.trigger(id);
       return reply.code(started ? 202 : 409).send({ started });
+    });
+
+    app.post('/api/items/monitor', async (req, reply) => {
+      // 请求体：{ "keys": ["sourceId::itemId", ...], "monitored": true | false }
+      const body = req.body as { keys?: unknown; monitored?: unknown } | undefined;
+      const { keys, monitored } = body && typeof body === 'object' ? body : {};
+      if (
+        !Array.isArray(keys) ||
+        keys.length > MAX_MONITOR_KEYS ||
+        !keys.every((key) => typeof key === 'string') ||
+        typeof monitored !== 'boolean'
+      ) {
+        return reply.code(400).send({ error: '请求体应为 { "keys": string[], "monitored": boolean }' });
+      }
+      return { updated: this.deps.setMonitored(keys as string[], monitored) };
     });
 
     app.post('/api/notify/test', async (_req, reply) => {

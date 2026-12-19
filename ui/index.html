@@ -7,7 +7,7 @@
     <title>VPS 库存看板</title>
     <link rel="stylesheet" href="/style.css" />
   </head>
-  <body>
+  <body class="is-entering">
     <header class="masthead">
       <div class="masthead-brand">
         <p class="kicker">VPS STOCK LEDGER</p>
@@ -15,6 +15,10 @@
         <p class="masthead-sub" id="subtitle">正在读取状态…</p>
       </div>
       <dl class="counters" id="counters" aria-live="polite">
+        <div class="counter counter-monitored">
+          <dt>监控中</dt>
+          <dd id="counter-monitored">–</dd>
+        </div>
         <div class="counter counter-in">
           <dt>有货</dt>
           <dd id="counter-in">–</dd>
@@ -22,10 +26,6 @@
         <div class="counter counter-out">
           <dt>缺货</dt>
           <dd id="counter-out">–</dd>
-        </div>
-        <div class="counter counter-unknown">
-          <dt>无库存信息</dt>
-          <dd id="counter-unknown">–</dd>
         </div>
         <div class="counter counter-error">
           <dt>异常数据源</dt>
@@ -43,15 +43,21 @@
     <div class="toolbar">
       <div class="filters" role="tablist" aria-label="筛选">
         <button type="button" role="tab" data-filter="all" aria-selected="true">全部</button>
+        <button type="button" role="tab" data-filter="monitored" aria-selected="false">监控中</button>
         <button type="button" role="tab" data-filter="in_stock" aria-selected="false">有货</button>
         <button type="button" role="tab" data-filter="error" aria-selected="false">异常</button>
       </div>
-      <input type="search" id="search" placeholder="搜索套餐或站点" autocomplete="off" spellcheck="false" />
+      <input type="search" id="search" placeholder="搜索套餐、分组或厂商" autocomplete="off" spellcheck="false" />
       <button type="button" class="ghost" id="testNotify">发送测试通知</button>
     </div>
 
+    <div class="hint" id="hint" hidden>
+      <span class="hint-mark" aria-hidden="true"></span>
+      <p><strong>还没有选择要监控的套餐。</strong>勾选套餐左侧的方框，或点分组、厂商右侧的「全部监控」。选中的套餐有货时才会推送通知，没选中的只展示库存。</p>
+    </div>
+
     <main class="board">
-      <section class="sources" id="sources" aria-label="数据源"></section>
+      <section class="vendors" id="vendors" aria-label="按厂商分类的商品"></section>
       <aside class="ledger" aria-label="动态">
         <div class="ledger-head">
           <h2>动态</h2>

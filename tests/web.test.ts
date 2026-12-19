@@ -13,7 +13,7 @@ function snapshot(): StatusSnapshot {
     generatedAt: 1,
     configError: null,
     settings: { interval: 60_000, on_start: 'notify', notifiers: ['telegram'] },
-    summary: { inStock: 1, outOfStock: 0, unknown: 0, sourcesOk: 1, sourcesError: 0 },
+    summary: { monitored: 0, inStock: 1, outOfStock: 0, unknown: 0, sourcesOk: 1, sourcesError: 0 },
     sources: [],
     items: [],
   };
@@ -25,6 +25,7 @@ async function start(t: TestContext, token = TOKEN): Promise<{ base: string; dep
     { id: 1, ts: 1, type: 'restock', sourceId: 's1', itemName: 'A', quantity: 2, message: '补货：A', notified: true, notifyError: null },
     { id: 2, ts: 2, type: 'sold_out', sourceId: 's1', itemName: 'A', quantity: null, message: '售罄：A', notified: false, notifyError: null },
   ];
+  const calls: Array<[string[], boolean]> = [];
   const deps: WebDeps = {
     snapshot: () => snapshot(),
     eventsSince: (since) => events.filter((event) => event.id > since),
@@ -37,6 +38,10 @@ async function start(t: TestContext, token = TOKEN): Promise<{ base: string; dep
     onStatus: () => () => {},
     trigger: () => true,
     hasSource: (id) => id === 's1',
+    setMonitored: (keys, monitored) => {
+      calls.push([keys, monitored]);
+      return keys.length;
+    },
     testNotify: async () => ({ ok: true }),
     host: '127.0.0.1',
     port: 0,
@@ -47,10 +52,41 @@ async function start(t: TestContext, token = TOKEN): Promise<{ base: string; dep
   t.after(() => server.close());
   // 测试内部通过闭包触发一次事件推送
   (deps as WebDeps & { __emit?: (event: EventRecord) => void }).__emit = (event) => listener?.(event);
+  (deps as WebDeps & { __calls?: Array<[string[], boolean]> }).__calls = calls;
   return { base: server.address, deps };
 }
 
 const auth = { authorization: `Bearer ${TOKEN}` };
+
+const postJson = (base: string, path: string, body: unknown, headers: Record<string, string> = auth): Promise<Response> =>
+  fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+
+test('WebServer：勾选监控接口批量设置，参数不对返回 400', async (t) => {
+  const { base, deps } = await start(t);
+  assert.equal((await postJson(base, '/api/items/monitor', { keys: ['s1::a'], monitored: true }, {})).status, 401, '未带 token');
+
+  const ok = await postJson(base, '/api/items/monitor', { keys: ['s1::a', 's1::b'], monitored: true });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), { updated: 2 });
+  assert.deepEqual((deps as WebDeps & { __calls: Array<[string[], boolean]> }).__calls, [[['s1::a', 's1::b'], true]]);
+
+  const none = await postJson(base, '/api/items/monitor', { keys: [], monitored: false });
+  assert.deepEqual(await none.json(), { updated: 0 }, '空列表是合法的空操作');
+
+  for (const bad of [
+    { keys: 's1::a', monitored: true },
+    { keys: ['s1::a'] },
+    { keys: ['s1::a'], monitored: 'yes' },
+    { keys: [1], monitored: true },
+    { monitored: true },
+  ]) {
+    const res = await postJson(base, '/api/items/monitor', bad);
+    assert.equal(res.status, 400, JSON.stringify(bad));
+    assert.match(String((await res.json() as { error?: unknown }).error), /keys/);
+  }
+  const broken = await fetch(`${base}/api/items/monitor`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: '{oops' });
+  assert.equal(broken.status, 400, '不是合法 JSON');
+});
 
 test('WebServer：healthz 免鉴权，/api/* 需要 token', async (t) => {
   const { base } = await start(t);

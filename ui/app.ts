@@ -1,7 +1,8 @@
 type ItemStatus = 'in_stock' | 'out_of_stock' | 'unknown';
 type SourceStatus = 'pending' | 'ok' | 'error';
-type EventType = 'restock' | 'sold_out' | 'source_error' | 'source_recovered' | 'notify_failed';
-type Filter = 'all' | 'in_stock' | 'error';
+type EventType = 'restock' | 'sold_out' | 'source_error' | 'source_recovered' | 'notify_failed' | 'monitor_changed';
+type Filter = 'all' | 'monitored' | 'in_stock' | 'error';
+type WatchScope = 'source' | 'vendor';
 
 interface ItemRow {
   key: string;
@@ -17,11 +18,13 @@ interface ItemRow {
   changedAt: number;
   lastNotifiedAt: number | null;
   notifyPending: boolean;
+  monitored: boolean;
   stale: boolean;
 }
 
 interface SourceRow {
   id: string;
+  vendor: string;
   name: string;
   url: string;
   type: string;
@@ -38,13 +41,15 @@ interface SourceRow {
   backoffFailures: number;
   itemCount: number;
   inStockCount: number;
+  unknownCount: number;
+  monitoredCount: number;
 }
 
 interface Snapshot {
   generatedAt: number;
   configError: string | null;
   settings: { interval: number; on_start: string; notifiers: string[] };
-  summary: { inStock: number; outOfStock: number; unknown: number; sourcesOk: number; sourcesError: number };
+  summary: { monitored: number; inStock: number; outOfStock: number; unknown: number; sourcesOk: number; sourcesError: number };
   sources: SourceRow[];
   items: ItemRow[];
 }
@@ -61,6 +66,23 @@ interface EventRow {
   notifyError: string | null;
 }
 
+/** 一个分组（数据源）在当前筛选下要显示的内容 */
+interface SourceView {
+  source: SourceRow;
+  rows: ItemRow[];
+  expanded: boolean;
+  /** 筛选、搜索视图里命中的分组一律展开，不提供“收起” */
+  collapsible: boolean;
+}
+
+interface VendorView {
+  name: string;
+  total: number;
+  monitored: number;
+  inStock: number;
+  sources: SourceView[];
+}
+
 const TOKEN_KEY = 'vpsmonitor.token';
 const EVENT_KEEP = 80;
 const EVENT_TAGS: Record<EventType, string> = {
@@ -69,6 +91,7 @@ const EVENT_TAGS: Record<EventType, string> = {
   source_error: '异常',
   source_recovered: '恢复',
   notify_failed: '通知失败',
+  monitor_changed: '监控',
 };
 
 const esc = (value: unknown): string => {
@@ -133,10 +156,22 @@ let stream: EventSource | null = null;
 let live = false;
 let reloadTimer: number | undefined;
 let toastTimer: number | undefined;
+let watchTimer: number | undefined;
 let renderedAt = Date.now();
+/** 上一次布局的指纹：没变就只更新分组内部，页面不会因为状态刷新而跳动 */
+let layoutKey: string | null = null;
+/** 鼠标按在页面上时暂缓重绘，避免点到一半 DOM 被换掉 */
+let pointerHeld = false;
+let renderPending = false;
 const freshKeys = new Set<string>();
 const freshEvents = new Set<number>();
-const seenSummary = { inStock: -1, outOfStock: -1, unknown: -1, sourcesError: -1 };
+const seenSummary = { monitored: -1, inStock: -1, outOfStock: -1, sourcesError: -1 };
+const manualOpen = new Set<string>();
+const manualClose = new Set<string>();
+const signatures = new Map<string, string>();
+/** 已经勾选但服务端还没确认的选择：queued 等待发送，unconfirmed 已发出。期间拉到的旧状态先叠加上它们 */
+const queued = new Map<string, boolean>();
+const unconfirmed = new Map<string, boolean>();
 
 async function api(path: string, init: RequestInit = {}): Promise<unknown> {
   const headers: Record<string, string> = { ...(init.headers as Record<string, string> | undefined) };
@@ -173,15 +208,37 @@ function setLive(next: boolean): void {
   byId('liveText').textContent = next ? '实时' : '重连中';
 }
 
+/** 监控计数全部由套餐推导，本地改了勾选后重算一遍即可。 */
+function recount(snap: Snapshot): void {
+  const bySource = new Map<string, number>();
+  let total = 0;
+  for (const item of snap.items) {
+    if (!item.monitored) continue;
+    total += 1;
+    bySource.set(item.sourceId, (bySource.get(item.sourceId) ?? 0) + 1);
+  }
+  snap.summary.monitored = total;
+  for (const source of snap.sources) source.monitoredCount = bySource.get(source.id) ?? 0;
+}
+
 async function loadStatus(): Promise<void> {
   try {
     const next = (await api('/api/status')) as Snapshot;
+    let touched = false;
+    for (const [key, monitored] of [...unconfirmed, ...queued]) {
+      const item = next.items.find((candidate) => candidate.key === key);
+      if (item && item.monitored !== monitored) {
+        item.monitored = monitored;
+        touched = true;
+      }
+    }
+    if (touched) recount(next);
     const previous = snapshot;
     snapshot = next;
     if (previous) {
+      const before = new Map(previous.items.map((item) => [item.key, item.status]));
       for (const item of next.items) {
-        const before = previous.items.find((candidate) => candidate.key === item.key);
-        if (item.status === 'in_stock' && before?.status !== 'in_stock') markFresh(item.key);
+        if (item.status === 'in_stock' && before.get(item.key) !== 'in_stock') markFresh(item.key);
       }
     }
     render();
@@ -234,7 +291,9 @@ function render(): void {
   renderBanner();
   renderSubtitle();
   renderCounters();
-  renderSources();
+  renderBoard();
+  // 事件列表平时只在收到新事件时重画；一条都没有时要补上“暂无动态”的占位
+  if (events.length === 0) renderEvents();
   tick();
 }
 
@@ -267,48 +326,69 @@ function renderCounters(): void {
       window.setTimeout(() => node.classList.remove('bump'), 300);
     }
   };
+  set('counter-monitored', summary?.monitored, seenSummary.monitored);
   set('counter-in', summary?.inStock, seenSummary.inStock);
   set('counter-out', summary?.outOfStock, seenSummary.outOfStock);
-  set('counter-unknown', summary?.unknown, seenSummary.unknown);
   set('counter-error', summary?.sourcesError, seenSummary.sourcesError);
   byId('counter-error').closest('.counter')?.classList.toggle('has-error', (summary?.sourcesError ?? 0) > 0);
+  byId<HTMLDivElement>('hint').hidden = !snapshot || snapshot.items.length === 0 || (summary?.monitored ?? 0) > 0;
   if (summary) Object.assign(seenSummary, summary);
   document.title = summary && summary.inStock > 0 ? `（${summary.inStock} 个有货）VPS 库存看板` : 'VPS 库存看板';
 }
 
-function sourceOrder(a: SourceRow, b: SourceRow): number {
-  const rank = (source: SourceRow): number =>
-    source.inStockCount > 0 ? 0 : source.status === 'error' ? 1 : source.status === 'ok' ? 2 : 3;
-  return rank(a) - rank(b) || b.inStockCount - a.inStockCount || a.name.localeCompare(b.name, 'zh-CN');
-}
+/** name 写成 “厂商 · 分组” 时取分组名，否则原样返回。 */
+const groupName = (source: SourceRow): string => source.name.split(' · ').slice(1).join(' · ') || source.name;
 
 function itemOrder(a: ItemRow, b: ItemRow): number {
   const rank = { in_stock: 0, out_of_stock: 1, unknown: 2 } as const;
-  return rank[a.status] - rank[b.status] || a.name.localeCompare(b.name);
+  return rank[a.status] - rank[b.status] || a.name.localeCompare(b.name, 'zh-CN');
 }
 
-function itemRow(item: ItemRow, source: SourceRow): string {
-  const status =
-    item.status === 'in_stock'
-      ? '<span class="stamp">有货</span>'
-      : item.status === 'out_of_stock'
-        ? '<span class="status-text">缺货</span>'
-        : '<span class="status-text unknown">未知</span>';
-  const classes: string[] = [item.status];
-  if (item.stale) classes.push('is-stale');
-  if (freshKeys.has(item.key)) classes.push('is-fresh');
-  return `<tr class="${classes.join(' ')}" data-key="${esc(item.key)}">
-    <td class="name">${esc(item.name)}${item.stale ? ' <span class="status-text unknown">已下架</span>' : ''}</td>
-    <td class="col-status">${status}</td>
-    <td class="qty col-qty">${item.quantity !== null ? item.quantity : '—'}</td>
-    <td class="price col-price">${esc(tidyPrice(item.price))}</td>
-    <td class="col-buy"><a class="buy" href="${esc(item.url ?? source.url)}" target="_blank" rel="noopener noreferrer">购买 ↗</a></td>
-  </tr>`;
+/** 筛选 + 搜索 + 展开状态 → 厂商 → 分组 的显示结构。 */
+function computeView(): VendorView[] {
+  if (!snapshot) return [];
+  const needle = query.trim().toLowerCase();
+  const searching = needle !== '';
+  const bySource = new Map<string, ItemRow[]>();
+  for (const item of snapshot.items) {
+    const list = bySource.get(item.sourceId);
+    if (list) list.push(item);
+    else bySource.set(item.sourceId, [item]);
+  }
+  const vendors = new Map<string, VendorView>();
+  for (const source of snapshot.sources) {
+    if (filter === 'monitored' && source.monitoredCount === 0) continue;
+    if (filter === 'in_stock' && source.inStockCount === 0) continue;
+    if (filter === 'error' && source.status !== 'error') continue;
+    const all = (bySource.get(source.id) ?? []).sort(itemOrder);
+    const ownHit = source.name.toLowerCase().includes(needle) || source.vendor.toLowerCase().includes(needle);
+    const matching = searching && !ownHit ? all.filter((item) => item.name.toLowerCase().includes(needle)) : all;
+    if (searching && matching.length === 0) continue;
+    let rows = matching;
+    if (!searching) {
+      if (filter === 'monitored') rows = all.filter((item) => item.monitored);
+      else if (filter === 'in_stock') rows = all.filter((item) => item.status === 'in_stock');
+    }
+    // 筛选或搜索时命中的分组全部展开；平时有监控项、有现货或出错的默认展开，其余折叠成一行，用户手动开合的优先
+    const filtered = searching || filter !== 'all';
+    const auto = source.monitoredCount > 0 || source.inStockCount > 0 || source.status === 'error';
+    const expanded = filtered || (!manualClose.has(source.id) && (auto || manualOpen.has(source.id)));
+    let vendor = vendors.get(source.vendor);
+    if (!vendor) {
+      vendor = { name: source.vendor, total: 0, monitored: 0, inStock: 0, sources: [] };
+      vendors.set(source.vendor, vendor);
+    }
+    vendor.sources.push({ source, rows, expanded, collapsible: !filtered });
+    vendor.total += source.itemCount;
+    vendor.monitored += source.monitoredCount;
+    vendor.inStock += source.inStockCount;
+  }
+  // 展开的排在前面，其余保持配置顺序（sort 是稳定的）
+  for (const vendor of vendors.values()) vendor.sources.sort((a, b) => Number(b.expanded) - Number(a.expanded));
+  return [...vendors.values()];
 }
 
-function sourceCard(source: SourceRow, items: ItemRow[], index: number): string {
-  const [site, ...rest] = source.name.split(' · ');
-  const name = rest.join(' · ') || source.name;
+function stateParts(source: SourceRow): string[] {
   const parts: string[] = [];
   if (source.status === 'pending') parts.push('等待首次检查');
   else if (source.status === 'error') parts.push(`连续失败 ${source.consecutiveErrors} 次`);
@@ -320,48 +400,184 @@ function sourceCard(source: SourceRow, items: ItemRow[], index: number): string 
       ? '检查中…'
       : `<span data-countdown="${source.nextRunAt ?? ''}">${source.nextRunAt !== null ? `${countdown(source.nextRunAt, renderedAt)}后再查` : ''}</span>`,
   );
-  const error = source.lastError && source.status === 'error' ? `<div class="card-error">${esc(source.lastError)}</div>` : '';
-  const hasStock = items.some((item) => item.status === 'in_stock');
-  return `<article class="card${source.status === 'error' ? ' is-error' : ''}" data-source="${esc(source.id)}" data-status="${source.status}" style="--i:${index}">
-    <header class="card-head">
+  return parts;
+}
+
+const vendorMetaText = (vendor: VendorView): string =>
+  `${vendor.sources.length} 个分组 · 共 ${vendor.total} 个套餐 · 监控 ${vendor.monitored} · 有货 ${vendor.inStock}`;
+
+const watchButton = (scope: WatchScope, id: string, monitored: boolean, disabled: boolean, label: string): string =>
+  `<button type="button" data-watch-scope="${scope}" data-id="${esc(id)}" data-monitored="${monitored ? '1' : '0'}"${
+    disabled ? ' disabled' : ''
+  }>${label}</button>`;
+
+const vendorDisabled = (vendor: VendorView, monitored: boolean): boolean =>
+  monitored ? vendor.monitored >= vendor.total : vendor.monitored === 0;
+
+function vendorSection(vendor: VendorView): string {
+  const cards = vendor.sources.filter((entry) => entry.expanded);
+  const folds = vendor.sources.filter((entry) => !entry.expanded);
+  const sourceElement = (entry: SourceView): string =>
+    entry.expanded
+      ? `<article class="card${entry.source.status === 'error' ? ' is-error' : ''}" data-source="${esc(entry.source.id)}" data-status="${entry.source.status}">${cardInner(entry)}</article>`
+      : `<div class="fold" data-source="${esc(entry.source.id)}" data-status="${entry.source.status}" role="button" tabindex="0" aria-expanded="false">${foldInner(entry)}</div>`;
+  return `<section class="vendor" data-vendor="${esc(vendor.name)}">
+    <header class="vendor-head">
       <div>
-        <span class="card-site">${esc(site)}</span>
-        <h3>${esc(name)}${hasStock ? ` <small>有货 ${source.inStockCount}</small>` : ''}</h3>
+        <h2>${esc(vendor.name)}</h2>
+        <p class="vendor-meta" data-vendor-meta>${esc(vendorMetaText(vendor))}</p>
       </div>
-      <div class="card-state"><span class="light-state"><span class="state-light"></span>${parts.join(' · ')}</span></div>
+      <div class="vendor-actions" data-vendor-actions data-vendor="${esc(vendor.name)}">
+        ${watchButton('vendor', vendor.name, true, vendorDisabled(vendor, true), '全部监控')}
+        ${watchButton('vendor', vendor.name, false, vendorDisabled(vendor, false), '取消全部')}
+      </div>
+    </header>
+    ${cards.length > 0 ? `<div class="cards">${cards.map(sourceElement).join('')}</div>` : ''}
+    ${folds.length > 0 ? `<div class="folds">${folds.map(sourceElement).join('')}</div>` : ''}
+  </section>`;
+}
+
+function itemRow(item: ItemRow, source: SourceRow): string {
+  const status =
+    item.status === 'in_stock'
+      ? '<span class="stamp">有货</span>'
+      : item.status === 'out_of_stock'
+        ? '<span class="status-text">缺货</span>'
+        : '<span class="status-text unknown">无库存信息</span>';
+  const classes: string[] = [item.status];
+  if (item.monitored) classes.push('is-monitored');
+  if (item.stale) classes.push('is-stale');
+  if (freshKeys.has(item.key)) classes.push('is-fresh');
+  return `<tr class="${classes.join(' ')}" data-key="${esc(item.key)}">
+    <td class="col-watch"><label class="watch" title="${item.monitored ? '取消监控' : '监控这个套餐：有货时通知'}"><input type="checkbox" data-watch="${esc(item.key)}" aria-label="监控 ${esc(item.name)}"${
+      item.monitored ? ' checked' : ''
+    } /><span class="watch-box"></span></label></td>
+    <td class="name">${esc(item.name)}${item.stale ? ' <span class="status-text unknown">已下架</span>' : ''}</td>
+    <td class="col-status">${status}</td>
+    <td class="qty col-qty">${item.quantity !== null ? item.quantity : '—'}</td>
+    <td class="price col-price">${esc(tidyPrice(item.price))}</td>
+    <td class="col-buy"><a class="buy" href="${esc(item.url ?? source.url)}" target="_blank" rel="noopener noreferrer">购买 ↗</a></td>
+  </tr>`;
+}
+
+function cardInner(entry: SourceView): string {
+  const { source, rows } = entry;
+  const chips =
+    (source.monitoredCount > 0 ? ` <small class="chip-watch">监控 ${source.monitoredCount}</small>` : '') +
+    (source.inStockCount > 0 ? ` <small>有货 ${source.inStockCount}</small>` : '');
+  const error = source.lastError && source.status === 'error' ? `<div class="card-error">${esc(source.lastError)}</div>` : '';
+  const empty = source.status === 'pending' ? '等待首次检查' : '没有解析到套餐';
+  return `<header class="card-head">
+      <h3>${esc(groupName(source))}${chips}</h3>
+      <div class="card-state"><span class="light-state"><span class="state-light"></span>${stateParts(source).join(' · ')}</span></div>
     </header>
     <div class="card-tools">
+      ${watchButton('source', source.id, true, source.itemCount - source.monitoredCount === 0, '本组全部监控')}
+      ${watchButton('source', source.id, false, source.monitoredCount === 0, '本组取消监控')}
+      <button type="button" data-check="${esc(source.id)}"${source.running ? ' disabled' : ''}>立即检查</button>
       <a href="${esc(source.url)}" target="_blank" rel="noopener noreferrer">商店 ↗</a>
-      <button type="button" data-check="${esc(source.id)}" ${source.running ? 'disabled' : ''}>立即检查</button>
+      ${entry.collapsible ? `<button type="button" data-fold="${esc(source.id)}">收起</button>` : ''}
     </div>
     ${error}
     <table class="items">
-      <thead><tr><th>套餐</th><th class="col-status">状态</th><th class="col-qty">库存</th><th class="col-price">价格</th><th class="col-buy"></th></tr></thead>
-      <tbody>${items.map((item) => itemRow(item, source)).join('')}</tbody>
-    </table>
-  </article>`;
+      <thead><tr><th class="col-watch">监控</th><th>套餐</th><th class="col-status">状态</th><th class="col-qty">库存</th><th class="col-price">价格</th><th class="col-buy"></th></tr></thead>
+      <tbody>${
+        rows.length > 0
+          ? rows.map((item) => itemRow(item, source)).join('')
+          : `<tr><td colspan="6" class="no-rows">${empty}</td></tr>`
+      }</tbody>
+    </table>`;
 }
 
-function renderSources(): void {
-  const root = byId('sources');
+function foldInner(entry: SourceView): string {
+  const { source } = entry;
+  const state =
+    source.status === 'pending'
+      ? '等待首次检查'
+      : source.status === 'error'
+        ? `连续失败 ${source.consecutiveErrors} 次`
+        : '正常';
+  const stock =
+    source.itemCount > 0 && source.inStockCount === 0 && source.itemCount === source.unknownCount
+      ? '无库存信息'
+      : source.inStockCount > 0
+        ? `有货 ${source.inStockCount}`
+        : '';
+  const meta = [`共 ${source.itemCount} 个套餐`, source.monitoredCount > 0 ? `监控 ${source.monitoredCount}` : '', stock]
+    .filter(Boolean)
+    .join(' · ');
+  return `<span class="fold-mark" aria-hidden="true">▸</span>
+    <span class="fold-name">${esc(groupName(source))}</span>
+    <span class="fold-meta">${esc(meta)}</span>
+    <span class="fold-state"><span class="state-light"></span>${state} · <span data-rel="${source.lastAttemptAt ?? ''}">${esc(
+      rel(source.lastAttemptAt, renderedAt),
+    )}</span></span>`;
+}
+
+function sourceSignature(entry: SourceView): string {
+  const { source } = entry;
+  return JSON.stringify([
+    source.status,
+    source.consecutiveErrors,
+    source.running,
+    source.lastAttemptAt,
+    source.latencyMs,
+    source.nextRunAt,
+    source.lastError,
+    source.monitoredCount,
+    source.inStockCount,
+    source.unknownCount,
+    entry.rows.map((row) => [row.key, row.status, row.quantity, row.stale, row.monitored, row.price, row.url]),
+  ]);
+}
+
+function focusedWatch(): string | null {
+  const active = document.activeElement;
+  return active instanceof HTMLInputElement && active.matches('input[data-watch]') ? (active.dataset.watch ?? null) : null;
+}
+
+function renderBoard(): void {
+  const root = byId('vendors');
   if (!snapshot) return;
-  const needle = query.trim().toLowerCase();
-  const visible = snapshot.sources
-    .filter((source) => filter === 'all' || (filter === 'in_stock' ? source.inStockCount > 0 : source.status === 'error'))
-    .filter((source) => {
-      if (!needle) return true;
-      const own = snapshot?.items.filter((item) => item.sourceId === source.id) ?? [];
-      return source.name.toLowerCase().includes(needle) || own.some((item) => item.name.toLowerCase().includes(needle));
-    })
-    .sort(sourceOrder);
-  root.innerHTML =
-    visible.length === 0
-      ? '<div class="empty">没有符合条件的数据源</div>'
-      : visible
-          .map((source, index) =>
-            sourceCard(source, (snapshot?.items ?? []).filter((item) => item.sourceId === source.id).sort(itemOrder), index),
-          )
-          .join('');
+  if (pointerHeld) {
+    renderPending = true;
+    return;
+  }
+  renderPending = false;
+  const view = computeView();
+  const focus = focusedWatch();
+  const key = JSON.stringify(
+    view.map((vendor) => [vendor.name, vendor.sources.map((entry) => [entry.source.id, entry.expanded, entry.rows.map((row) => row.key)])]),
+  );
+  if (key !== layoutKey) {
+    layoutKey = key;
+    signatures.clear();
+    root.innerHTML =
+      view.length === 0
+        ? '<div class="empty">没有符合条件的分组</div>'
+        : view.map((vendor) => vendorSection(vendor)).join('');
+    for (const vendor of view) for (const entry of vendor.sources) signatures.set(entry.source.id, sourceSignature(entry));
+  } else {
+    for (const vendor of view) {
+      const section = root.querySelector<HTMLElement>(`section.vendor[data-vendor="${CSS.escape(vendor.name)}"]`);
+      if (!section) continue;
+      const meta = section.querySelector<HTMLElement>("[data-vendor-meta]");
+      if (meta) meta.textContent = vendorMetaText(vendor);
+      for (const button of section.querySelectorAll<HTMLButtonElement>("[data-vendor-actions] [data-watch-scope]")) {
+        button.disabled = vendorDisabled(vendor, button.dataset.monitored === '1');
+      }
+      for (const entry of vendor.sources) {
+        const signature = sourceSignature(entry);
+        if (signatures.get(entry.source.id) === signature) continue;
+        signatures.set(entry.source.id, signature);
+        const element = root.querySelector<HTMLElement>(`[data-source="${CSS.escape(entry.source.id)}"]`);
+        if (!element) continue;
+        element.dataset.status = entry.source.status;
+        element.innerHTML = entry.expanded ? cardInner(entry) : foldInner(entry);
+      }
+    }
+  }
+  if (focus) root.querySelector<HTMLInputElement>(`input[data-watch="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
 }
 
 function eventRow(event: EventRow): string {
@@ -391,31 +607,147 @@ function tick(): void {
   });
 }
 
+// ---------- 选择监控 ----------
+
+function setWatch(key: string, monitored: boolean): void {
+  queued.set(key, monitored);
+  unconfirmed.delete(key);
+  if (snapshot) {
+    const item = snapshot.items.find((candidate) => candidate.key === key);
+    if (item) {
+      item.monitored = monitored;
+      recount(snapshot);
+    }
+  }
+}
+
+/** 某个分组或某个厂商里，还没处于目标状态的套餐。 */
+function keysFor(scope: WatchScope, id: string, monitored: boolean): string[] {
+  if (!snapshot) return [];
+  const sources = new Set(snapshot.sources.filter((source) => source.vendor === id).map((source) => source.id));
+  return snapshot.items
+    .filter((item) => item.monitored !== monitored && (scope === 'source' ? item.sourceId === id : sources.has(item.sourceId)))
+    .map((item) => item.key);
+}
+
+async function flushWatch(): Promise<void> {
+  clearTimeout(watchTimer);
+  if (queued.size === 0) return;
+  const batch = new Map(queued);
+  queued.clear();
+  for (const [key, value] of batch) unconfirmed.set(key, value);
+  const groups = new Map<boolean, string[]>();
+  for (const [key, value] of batch) groups.set(value, [...(groups.get(value) ?? []), key]);
+  try {
+    for (const [monitored, keys] of groups) {
+      await api('/api/items/monitor', { method: 'POST', body: JSON.stringify({ keys, monitored }) });
+    }
+  } catch (err) {
+    toast(`保存监控选择失败：${err instanceof Error ? err.message : String(err)}`, true);
+  } finally {
+    for (const [key, value] of batch) {
+      if (unconfirmed.get(key) === value) unconfirmed.delete(key);
+    }
+    // 以服务端结果为准（失败时借此回滚）
+    await loadStatus();
+  }
+}
+
+function scheduleWatch(): void {
+  render();
+  clearTimeout(watchTimer);
+  watchTimer = window.setTimeout(() => void flushWatch(), 250);
+}
+
 // ---------- 交互 ----------
+
+function toggleFold(sourceId: string, expand: boolean): void {
+  if (expand) {
+    manualOpen.add(sourceId);
+    manualClose.delete(sourceId);
+  } else {
+    manualClose.add(sourceId);
+    manualOpen.delete(sourceId);
+  }
+  render();
+}
 
 function bind(): void {
   document.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach((button) => {
     button.addEventListener('click', () => {
       filter = button.dataset.filter as Filter;
       document.querySelectorAll('[data-filter]').forEach((peer) => peer.setAttribute('aria-selected', String(peer === button)));
-      renderSources();
+      render();
     });
   });
 
   byId<HTMLInputElement>('search').addEventListener('input', (event) => {
     query = (event.target as HTMLInputElement).value;
-    renderSources();
+    render();
   });
 
-  byId('sources').addEventListener('click', (event) => {
-    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-check]');
-    if (!button) return;
-    const id = button.dataset.check ?? '';
-    button.disabled = true;
-    api(`/api/sources/${encodeURIComponent(id)}/check`, { method: 'POST' })
-      .then(() => scheduleReload())
-      .catch((err: unknown) => toast(err instanceof Error ? err.message : String(err), true));
+  const root = byId('vendors');
+
+  root.addEventListener('change', (event) => {
+    const input = (event.target as HTMLElement | null)?.closest<HTMLInputElement>('input[data-watch]');
+    if (!input) return;
+    setWatch(input.dataset.watch ?? '', input.checked);
+    scheduleWatch();
   });
+
+  root.addEventListener('click', (event) => {
+    const target = event.target as HTMLElement;
+    const check = target.closest<HTMLButtonElement>('[data-check]');
+    if (check) {
+      const id = check.dataset.check ?? '';
+      check.disabled = true;
+      api(`/api/sources/${encodeURIComponent(id)}/check`, { method: 'POST' })
+        .then(() => scheduleReload())
+        .catch((err: unknown) => toast(err instanceof Error ? err.message : String(err), true));
+      return;
+    }
+    const scopeButton = target.closest<HTMLButtonElement>('[data-watch-scope]');
+    if (scopeButton) {
+      const scope = scopeButton.dataset.watchScope;
+      if (scope !== 'source' && scope !== 'vendor') return;
+      const monitored = scopeButton.dataset.monitored === '1';
+      const keys = keysFor(scope, scopeButton.dataset.id ?? '', monitored);
+      if (keys.length === 0) return;
+      for (const key of keys) setWatch(key, monitored);
+      void flushWatch();
+      return;
+    }
+    const collapse = target.closest<HTMLButtonElement>('[data-fold]');
+    if (collapse) {
+      toggleFold(collapse.dataset.fold ?? '', false);
+      return;
+    }
+    const fold = target.closest<HTMLElement>('.fold');
+    if (fold) toggleFold(fold.dataset.source ?? '', true);
+  });
+
+  root.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    const fold = (event.target as HTMLElement).closest<HTMLElement>('.fold');
+    if (!fold) return;
+    event.preventDefault();
+    toggleFold(fold.dataset.source ?? '', true);
+  });
+
+  // 指针按住期间不重绘，松开后再补上，避免点到一半列表被刷新换掉
+  root.addEventListener('pointerdown', () => {
+    pointerHeld = true;
+  });
+  const release = (): void => {
+    if (!pointerHeld) return;
+    pointerHeld = false;
+    if (!renderPending) return;
+    renderPending = false;
+    // click 事件在 pointerup 之后才派发：此刻就换 DOM，刚按下的按钮会收不到 click，所以延后一拍
+    window.setTimeout(render, 0);
+  };
+  window.addEventListener('pointerup', release);
+  window.addEventListener('pointercancel', release);
 
   byId<HTMLButtonElement>('testNotify').addEventListener('click', (_event) => {
     const button = byId<HTMLButtonElement>('testNotify');
@@ -445,6 +777,9 @@ function bind(): void {
     // SSE 断开时兜底轮询
     if (!live) void loadStatus();
   }, 1000);
+
+  // 入场动画只在第一次打开时播，之后筛选、勾选引起的重排不再闪
+  window.setTimeout(() => document.body.classList.remove('is-entering'), 1600);
 }
 
 bind();

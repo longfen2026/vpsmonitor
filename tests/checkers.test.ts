@@ -3,7 +3,6 @@ import { test } from 'node:test';
 import type { HtmlSource } from '../src/config/schema.ts';
 import { extract, normalizeText, pageText, parseExtractSpec, parseHtmlItems, ParseError } from '../src/core/checkers/html.ts';
 import { parseJsonItems } from '../src/core/checkers/json.ts';
-import { applyWatch } from '../src/core/checkers/index.ts';
 import { fixture, makeConfig, sourceOf } from './helpers.ts';
 
 const BASE = 'https://polocloud.net/index.php?rp=/store/dedicated-server';
@@ -138,16 +137,6 @@ test('PoloCloud 真实样本：分组 slug 拼错时 expect 兜底报错', () =>
   // 站方对不存在的 slug 会静默返回默认分组页，靠 expect 识别
   const page = fixture('polocloud', 'dedicated-server.html');
   assert.throws(() => parseHtmlItems(page, htmlSource({ expect: '香港Lite VPS - PoloCloud' }), BASE), /expect 文案/);
-});
-
-test('watch 按 "id 名称" 过滤，一条不中即报错', () => {
-  const page = fixture('polocloud', 'tmnet-nat.html');
-  const source = htmlSource({ expect: '马来西亚TMNet NAT - PoloCloud', watch: ['Malayisia-(512|1024)M'] });
-  const all = parseHtmlItems(page, htmlSource({ expect: '马来西亚TMNet NAT - PoloCloud' }), BASE);
-  assert.equal(all.length, 4);
-  assert.deepEqual(applyWatch(all, source.watch).map((item) => item.name), ['Malayisia-512M', 'Malayisia-1024M']);
-  assert.deepEqual(applyWatch(all, undefined).length, 4);
-  assert.deepEqual(applyWatch(all, ['不存在的套餐']), []);
 });
 
 test('VPS.SOY 真实样本：深港IX 三个套餐，库存可为负数', () => {

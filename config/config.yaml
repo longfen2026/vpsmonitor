@@ -44,6 +44,8 @@ web:
 # name/id/price/url  "CSS选择器" 取文本，"CSS选择器@属性" 取属性，"@属性" 取卡片自身属性
 # quantity  对卡片文本跑正则，第一个捕获组（没有捕获组则整个匹配）作为库存数字
 # out_of_stock / out_of_stock_selector / in_stock  没有数字时的兜底：缺货文案 / 缺货元素 / 有货文案
+# vendor    厂商名，看板按它分区
+# watch     （可选）正则数组：第一次发现「id 名称」匹配的套餐时自动设为监控。之后以看板上的勾选为准
 x-polocloud-items: &polocloud-items
   selector: "div.package[id^='product']"
   id: "@id" # product556，站内稳定的套餐 ID
@@ -56,8 +58,14 @@ x-polocloud-items: &polocloud-items
 
 x-polocloud: &polocloud
   type: html
+  vendor: PoloCloud
   interval: 60s
   items: *polocloud-items
+
+# 页面上没有库存数字的分组：判断不了补货，列出来只是为了能在看板上挑选，所以查得慢一些
+x-polocloud-slow: &polocloud-slow
+  <<: *polocloud
+  interval: 5m
 
 x-vpssoy-items: &vpssoy-items
   selector: "div.card.cartitem"
@@ -68,10 +76,12 @@ x-vpssoy-items: &vpssoy-items
 
 x-vpssoy: &vpssoy
   type: html
+  vendor: VPS.SOY
   interval: 60s
   expect: "购物车"
   items: *vpssoy-items
 
+# 默认所有套餐都不监控：打开看板，勾选要盯的套餐（或按分组 / 厂商一键全选），有货才会推送通知。
 sources:
   # ---------- VPS.SOY（fid=1 下共 7 个商品组）----------
   - id: vpssoy-hk-3net
@@ -103,7 +113,9 @@ sources:
     url: https://www.vps.soy/cart?fid=1&gid=8
     <<: *vpssoy
 
-  # ---------- PoloCloud（只列页面上带库存数字的分组）----------
+  # ---------- PoloCloud：商店全部 27 个分组 ----------
+  # PoloCloud 对不存在的分组地址会静默返回默认分组页，所以每个源都用 expect 核对页面标题。
+  # 前 14 个分组里有套餐开了库存控制（页面带「N 可用」），能判断补货，每分钟查一次。
   - id: polocloud-dedicated
     name: PoloCloud · 独立服务器
     url: https://polocloud.net/index.php?rp=/store/dedicated-server
@@ -119,14 +131,10 @@ sources:
     url: https://polocloud.net/index.php?rp=/store/kr-nat
     expect: "韩国家宽 NAT - PoloCloud"
     <<: *polocloud
-  # 只关心其中某几个套餐时，用 watch 过滤（对 "id 名称" 做正则）。下面几组里只有个别套餐开了库存控制，
-  # 其余套餐页面没有库存数字，用 watch 收窄，避免看板里一堆“未知”。
   - id: polocloud-tmnet-nat
     name: PoloCloud · 马来西亚TMNet NAT
     url: https://polocloud.net/index.php?rp=/store/tmnet-nat
     expect: "马来西亚TMNet NAT - PoloCloud"
-    watch:
-      - "Malayisia-(512|1024)M"
     <<: *polocloud
   - id: polocloud-ctm-vds
     name: PoloCloud · 澳门CTM VDS
@@ -142,29 +150,21 @@ sources:
     name: PoloCloud · 德国 Standard VPS
     url: https://polocloud.net/index.php?rp=/store/germany-standard-vps
     expect: "德国 Standard VPS - PoloCloud"
-    watch:
-      - "DEStandard-512M"
     <<: *polocloud
   - id: polocloud-hklite-ipv6
     name: PoloCloud · HKLite IPv6 VPS
     url: https://polocloud.net/index.php?rp=/store/hklite-ipv6-vps
     expect: "HKLite IPv6 VPS - PoloCloud"
-    watch:
-      - "HKLite6-512M-传家宝"
     <<: *polocloud
   - id: polocloud-jpntt-ipv6
     name: PoloCloud · JPNTT IPv6 VPS
     url: https://polocloud.net/index.php?rp=/store/jpntt6-vps
     expect: "JPNTT IPv6 VPS - PoloCloud"
-    watch:
-      - "JPNTT6-512M-传家宝"
     <<: *polocloud
   - id: polocloud-sglite-ipv6
     name: PoloCloud · SGLite IPv6 VPS
     url: https://polocloud.net/index.php?rp=/store/sglite6-vps
     expect: "SGLite IPv6 VPS - PoloCloud"
-    watch:
-      - "SGLite6-512M-传家宝"
     <<: *polocloud
   - id: polocloud-uslite-ipv6
     name: PoloCloud · USLite IPv6 VPS
@@ -175,23 +175,83 @@ sources:
     name: PoloCloud · TWLite IPv6 VPS
     url: https://polocloud.net/index.php?rp=/store/tw-ipv6-vps
     expect: "TWLite IPv6 VPS - PoloCloud"
-    watch:
-      - "TWLite6-512M-传家宝"
     <<: *polocloud
   - id: polocloud-us-lite
     name: PoloCloud · 美国Lite VPS
     url: https://polocloud.net/index.php?rp=/store/us-lite-vps
     expect: "美国Lite VPS - PoloCloud"
-    watch:
-      - "USLite-512M"
     <<: *polocloud
   - id: polocloud-us-pro
     name: PoloCloud · 美国Pro VPS
     url: https://polocloud.net/index.php?rp=/store/uspro-vps
     expect: "美国Pro VPS - PoloCloud"
-    watch:
-      - "USPro-512M"
     <<: *polocloud
 
-  # PoloCloud 其余分组（香港/日本/台湾/新加坡/英国的 Lite/Premium/Standard、Pro 等）没有开启库存控制，
-  # 页面上没有库存数字，监控项会一直显示为“未知”，所以默认不收。要收的话照抄一段、改 id/name/url/expect 即可。
+  # 后 13 个分组目前没有套餐开库存控制，页面没有库存数字，看板上显示为「未知」：
+  # 一样可以勾选（一旦站方开始限量和售罄就能盯到补货），但每 5 分钟查一次就够了。
+  # expect 里的方括号要转义，否则会被当成正则的字符组。
+  - id: polocloud-hinet-nat
+    name: PoloCloud · 台湾HiNet NAT
+    url: https://polocloud.net/index.php?rp=/store/hinet-nat
+    expect: "台湾HiNet NAT - PoloCloud"
+    <<: *polocloud-slow
+  - id: polocloud-hk-lite
+    name: PoloCloud · 香港Lite VPS
+    url: https://polocloud.net/index.php?rp=/store/hk-lite-vps
+    expect: "香港Lite VPS - PoloCloud"
+    <<: *polocloud-slow
+  - id: polocloud-hk-standard
+    name: PoloCloud · 香港Standard VPS
+    url: https://polocloud.net/index.php?rp=/store/hk-standard-vps
+    expect: "香港Standard VPS - PoloCloud"
+    <<: *polocloud-slow
+  - id: polocloud-hk-premium
+    name: PoloCloud · 香港Premium VPS
+    url: https://polocloud.net/index.php?rp=/store/hk-premium-vps
+    expect: "香港Premium VPS - PoloCloud"
+    <<: *polocloud-slow
+  - id: polocloud-mo-hklite
+    name: PoloCloud · [澳门] 香港Lite VPS
+    url: https://polocloud.net/index.php?rp=/store/mo-hklite-vps
+    expect: '\[澳门\] 香港Lite VPS - PoloCloud'
+    <<: *polocloud-slow
+  - id: polocloud-tw-hklite
+    name: PoloCloud · [台湾] 香港Lite VPS
+    url: https://polocloud.net/index.php?rp=/store/tw-hklite-vps
+    expect: '\[台湾\] 香港Lite VPS - PoloCloud'
+    <<: *polocloud-slow
+  - id: polocloud-tw-lite
+    name: PoloCloud · 台湾Lite VPS
+    url: https://polocloud.net/index.php?rp=/store/tw-lite-vps
+    expect: "台湾Lite VPS - PoloCloud"
+    <<: *polocloud-slow
+  - id: polocloud-jp-lite
+    name: PoloCloud · 日本Lite VPS
+    url: https://polocloud.net/index.php?rp=/store/jp-lite-vps
+    expect: "日本Lite VPS - PoloCloud"
+    <<: *polocloud-slow
+  - id: polocloud-jp-pro
+    name: PoloCloud · 日本Pro VPS
+    url: https://polocloud.net/index.php?rp=/store/jp-pro-vps
+    expect: "日本Pro VPS - PoloCloud"
+    <<: *polocloud-slow
+  - id: polocloud-sg-lite
+    name: PoloCloud · 新加坡Lite VPS
+    url: https://polocloud.net/index.php?rp=/store/sgp-lite-vps
+    expect: "新加坡Lite VPS - PoloCloud"
+    <<: *polocloud-slow
+  - id: polocloud-uk-lite
+    name: PoloCloud · 英国Lite VPS
+    url: https://polocloud.net/index.php?rp=/store/uk-lite-vps
+    expect: "英国Lite VPS - PoloCloud"
+    <<: *polocloud-slow
+  - id: polocloud-uk-premium
+    name: PoloCloud · 英国Premium VPS
+    url: https://polocloud.net/index.php?rp=/store/uk-premium-vps
+    expect: "英国Premium VPS - PoloCloud"
+    <<: *polocloud-slow
+  - id: polocloud-polomail
+    name: PoloCloud · Polo邮局
+    url: https://polocloud.net/index.php?rp=/store/polomail
+    expect: "Polo邮局 - PoloCloud"
+    <<: *polocloud-slow

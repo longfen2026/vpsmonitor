@@ -40,7 +40,9 @@ export function loadConfigFile(filePath: string, env: NodeJS.ProcessEnv = proces
   let raw: unknown;
   try {
     // merge: 开启 YAML 的 <<: *anchor 合并键，配置里用它避免重复
-    raw = YAML.parse(fs.readFileSync(filePath, 'utf8'), { merge: true });
+    // maxAliasCount: 库默认只允许 100 个别名展开（防 billion-laughs）。每个数据源套一两层锚点就要用掉 2~3 个，
+    // 数据源一多就会误报，这里放宽到足够几百个数据源；真正的指数展开仍会超限被拦
+    raw = YAML.parse(fs.readFileSync(filePath, 'utf8'), { merge: true, maxAliasCount: 5000 });
   } catch (err) {
     throw new ConfigError(`${filePath} 不是合法的 YAML: ${err instanceof Error ? err.message : String(err)}`);
   }

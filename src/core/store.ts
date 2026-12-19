@@ -10,7 +10,7 @@ const str = (value: SQLOutputValue | undefined): string | null => (typeof value 
 const bool = (value: SQLOutputValue | undefined): boolean => value === 1;
 
 const ITEM_COLUMNS =
-  'key, source_id, item_id, name, status, quantity, price, url, first_seen_at, last_seen_at, changed_at, last_notified_at, notify_pending';
+  'key, source_id, item_id, name, status, quantity, price, url, first_seen_at, last_seen_at, changed_at, last_notified_at, notify_pending, monitored';
 
 function toItem(row: Row): ItemState {
   return {
@@ -27,6 +27,7 @@ function toItem(row: Row): ItemState {
     changedAt: num(row['changed_at']) ?? 0,
     lastNotifiedAt: num(row['last_notified_at']),
     notifyPending: bool(row['notify_pending']),
+    monitored: bool(row['monitored']),
   };
 }
 
@@ -82,7 +83,8 @@ export class Store {
         last_seen_at INTEGER NOT NULL,
         changed_at INTEGER NOT NULL,
         last_notified_at INTEGER,
-        notify_pending INTEGER NOT NULL DEFAULT 0
+        notify_pending INTEGER NOT NULL DEFAULT 0,
+        monitored INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS item_state_source ON item_state(source_id);
       CREATE TABLE IF NOT EXISTS source_state (
@@ -107,6 +109,11 @@ export class Store {
         notify_error TEXT
       );
     `);
+    // 旧版本的状态库没有 monitored 列（当时页面上所有套餐都监控），原地补上，默认都不监控
+    const columns = (this.db.prepare('PRAGMA table_info(item_state)').all() as Row[]).map((column) => column['name']);
+    if (!columns.includes('monitored')) {
+      this.db.exec('ALTER TABLE item_state ADD COLUMN monitored INTEGER NOT NULL DEFAULT 0');
+    }
   }
 
   getItem(key: string): ItemState | undefined {
@@ -114,10 +121,11 @@ export class Store {
     return row ? toItem(row) : undefined;
   }
 
+  /** monitored 只在首次入库时由本方法写入，之后只认 setMonitored：检查流程中途改不了用户的选择。 */
   saveItem(item: ItemState): void {
     this.db
       .prepare(
-        `INSERT INTO item_state (${ITEM_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO item_state (${ITEM_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET
            name = excluded.name, status = excluded.status, quantity = excluded.quantity, price = excluded.price,
            url = excluded.url, last_seen_at = excluded.last_seen_at, changed_at = excluded.changed_at,
@@ -137,7 +145,27 @@ export class Store {
         item.changedAt,
         item.lastNotifiedAt,
         item.notifyPending ? 1 : 0,
+        item.monitored ? 1 : 0,
       );
+  }
+
+  /** 批量选中 / 取消监控；返回实际改动的行数（本来就处于目标状态的和不存在的 key 都不算）。 */
+  setMonitored(keys: string[], monitored: boolean): number {
+    const flag = monitored ? 1 : 0;
+    // SQLite 的 changes 按 WHERE 命中数计，所以要把“已经是目标状态”的行排除掉
+    const update = this.db.prepare('UPDATE item_state SET monitored = ? WHERE key = ? AND monitored != ?');
+    let changed = 0;
+    this.db.exec('BEGIN');
+    try {
+      for (const key of keys) {
+        changed += Number(update.run(flag, key, flag).changes);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return changed;
   }
 
   itemsForSource(sourceId: string): ItemState[] {

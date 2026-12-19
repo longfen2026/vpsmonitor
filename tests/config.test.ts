@@ -3,11 +3,17 @@ import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { applyWatch } from '../src/core/checkers/index.ts';
 import { parseHtmlItems } from '../src/core/checkers/html.ts';
 import { ConfigLoader, expandEnv, loadConfigFile } from '../src/config/loader.ts';
-import { ConfigError, DEFAULT_USER_AGENT, parseConfig, parseDuration } from '../src/config/schema.ts';
+import { ConfigError, DEFAULT_USER_AGENT, parseConfig, parseDuration, vendorOf } from '../src/config/schema.ts';
 import { fixture, makeConfig, tempDir } from './helpers.ts';
+
+test('vendorOf：优先 vendor，否则取 “厂商 · 分组” 的厂商部分', () => {
+  assert.equal(vendorOf({ name: 'PoloCloud · 独立服务器' }), 'PoloCloud');
+  assert.equal(vendorOf({ name: 'VPS.SOY · 深港IX', vendor: '大豆' }), '大豆');
+  assert.equal(vendorOf({ name: '本地商店' }), '本地商店');
+  assert.equal(vendorOf({ name: 'a · b · c' }), 'a');
+});
 
 test('parseDuration 支持单位与纯数字', () => {
   assert.equal(parseDuration('500ms'), 500);
@@ -117,6 +123,31 @@ test('loadConfigFile：YAML 锚点与合并键、环境变量、错误提示', (
   assert.throws(() => loadConfigFile(path.join(dir, 'nope.yaml'), {}), /找不到配置文件/);
 });
 
+test('loadConfigFile：几十个数据源共用锚点时不应触发别名数量上限', (t) => {
+  // 每个数据源用掉 2 个别名（合并键 + items），几十个就超过 yaml 库默认的 100；上限放宽到能容纳几百个数据源
+  const dir = tempDir(t);
+  const file = path.join(dir, 'config.yaml');
+  const sources = Array.from({ length: 60 }, (_, i) => `  - id: s${i}\n    name: S${i}\n    url: https://e.com/${i}\n    <<: *base`).join('\n');
+  writeFileSync(
+    file,
+    [
+      'web:',
+      '  enabled: false',
+      'x-base: &base',
+      '  type: html',
+      '  items: &items',
+      '    selector: ".item"',
+      "    name: '.n'",
+      'sources:',
+      sources,
+      '',
+    ].join('\n'),
+  );
+  const config = loadConfigFile(file, {});
+  assert.equal(config.sources.length, 60);
+  assert.deepEqual(config.sources[59]?.items, { selector: '.item', name: '.n' });
+});
+
 test('ConfigLoader：reload 与 watch', async (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, 'config.yaml');
@@ -143,20 +174,33 @@ test('ConfigLoader：reload 与 watch', async (t) => {
   assert.equal(loader.current.sources[0]?.name, 'A3', '非法配置不覆盖当前配置，合法配置生效');
 });
 
-test('仓库默认配置：21 个数据源都能用对应样本解析出带库存数字的监控项', () => {
+test('仓库默认配置：两家商店的全部分组都在，默认没有任何预选规则', () => {
   const config = loadConfigFile(fileURLToPath(new URL('../config/config.yaml', import.meta.url)), {});
-  assert.equal(config.sources.length, 21);
+  assert.equal(config.sources.length, 34, 'VPS.SOY 7 个商品组 + PoloCloud 27 个分组');
   assert.equal(config.web.port, 8080);
   assert.equal(config.notifications.telegram, undefined, '未设置环境变量时 Telegram 不启用');
   assert.ok(config.global.timeout >= 30_000, '国内访问 PoloCloud 较慢，超时不应低于 30s');
+  assert.equal(config.sources.some((source) => source.watch), false, '默认所有套餐都不监控，靠看板勾选');
+  assert.deepEqual([...new Set(config.sources.map((source) => source.vendor))], ['VPS.SOY', 'PoloCloud']);
+
+  let total = 0;
   for (const source of config.sources) {
     if (source.type !== 'html') throw new Error(`${source.id} 应为 html 类型`);
+    assert.ok(source.expect, `${source.id} 应配置 expect 做健全性检查`);
     const url = new URL(source.url);
     const file = url.searchParams.has('gid')
       ? `vpssoy/f1g${url.searchParams.get('gid')}.html`
       : `polocloud/${url.searchParams.get('rp')?.split('/').pop()}.html`;
-    const watched = applyWatch(parseHtmlItems(fixture(...file.split('/')), source, source.url), source.watch);
-    assert.ok(watched.length > 0, `${source.id} 应至少解析出一个监控项`);
-    assert.ok(watched.every((item) => item.quantity !== null), `${source.id} 的监控项应带库存数字`);
+    const items = parseHtmlItems(fixture(...file.split('/')), source, source.url);
+    assert.ok(items.length > 0, `${source.id} 应至少解析出一个监控项`);
+    total += items.length;
+    const numbered = items.filter((item) => item.quantity !== null).length;
+    if (source.interval === config.global.interval) {
+      assert.ok(numbered > 0, `${source.id} 每分钟查一次，应有带库存数字的套餐`);
+    } else {
+      assert.equal(source.interval, 300_000, `${source.id} 没有库存数字，应降到 5 分钟一次`);
+      assert.equal(numbered, 0, `${source.id} 现在有带库存数字的套餐了，应改回每分钟检查`);
+    }
   }
+  assert.equal(total, 202, '样本页面里的套餐总数变了的话，重新抓取样本并更新这个数字');
 });

@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { ConfigLoader } from './config/loader.ts';
-import type { Config, Source } from './config/schema.ts';
+import { vendorOf, type Config, type Source } from './config/schema.ts';
 import { runCheck } from './core/checkers/index.ts';
 import { Engine } from './core/engine.ts';
 import { Scheduler } from './core/scheduler.ts';
@@ -17,6 +17,7 @@ export interface AppOptions {
 }
 
 export interface SourceRow extends SourceState {
+  vendor: string;
   name: string;
   url: string;
   type: Source['type'];
@@ -26,6 +27,9 @@ export interface SourceRow extends SourceState {
   backoffFailures: number;
   itemCount: number;
   inStockCount: number;
+  /** 页面上没有库存数字的套餐数 */
+  unknownCount: number;
+  monitoredCount: number;
 }
 
 export interface ItemRow extends ItemState {
@@ -37,7 +41,14 @@ export interface StatusSnapshot {
   generatedAt: number;
   configError: string | null;
   settings: { interval: number; on_start: string; notifiers: string[] };
-  summary: { inStock: number; outOfStock: number; unknown: number; sourcesOk: number; sourcesError: number };
+  summary: {
+    monitored: number;
+    inStock: number;
+    outOfStock: number;
+    unknown: number;
+    sourcesOk: number;
+    sourcesError: number;
+  };
   sources: SourceRow[];
   items: ItemRow[];
 }
@@ -101,6 +112,13 @@ export class App {
     return result.ok ? 'ok' : 'error';
   }
 
+  /** 看板勾选：选中 / 取消监控一批套餐（key 为 "sourceId::itemId"），返回改动数量。 */
+  setMonitored(keys: string[], monitored: boolean): number {
+    const changed = this.engine.setMonitored(keys, monitored);
+    if (changed > 0) this.notifyStatus();
+    return changed;
+  }
+
   async start(): Promise<void> {
     const config = this.applied;
     this.unwatch = this.loader.watch({
@@ -127,6 +145,7 @@ export class App {
         onStatus: (listener) => this.onStatus(listener),
         trigger: (sourceId) => this.scheduler.trigger(sourceId),
         hasSource: (sourceId) => this.applied.sources.some((source) => source.id === sourceId),
+        setMonitored: (keys, monitored) => this.setMonitored(keys, monitored),
         testNotify: () => this.testNotify(),
         host: config.web.host,
         port: config.web.port,
@@ -158,6 +177,7 @@ export class App {
       const sourceItems = live.filter((item) => item.sourceId === source.id);
       return {
         ...state,
+        vendor: vendorOf(source),
         name: source.name,
         url: source.url,
         type: source.type,
@@ -167,6 +187,8 @@ export class App {
         backoffFailures: loop?.failures ?? 0,
         itemCount: sourceItems.length,
         inStockCount: sourceItems.filter((item) => item.status === 'in_stock').length,
+        unknownCount: sourceItems.filter((item) => item.status === 'unknown').length,
+        monitoredCount: sourceItems.filter((item) => item.monitored).length,
       };
     });
     const lastOkAtBySource = new Map(sources.map((source) => [source.id, source.lastOkAt]));
@@ -183,6 +205,7 @@ export class App {
         notifiers: this.notifications.names,
       },
       summary: {
+        monitored: live.filter((item) => item.monitored).length,
         inStock: count('in_stock'),
         outOfStock: count('out_of_stock'),
         unknown: count('unknown'),

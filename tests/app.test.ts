@@ -19,10 +19,10 @@ async function until(condition: () => boolean, what: string, timeoutMs = 4000): 
   }
 }
 
-const page = (planA: number | null): string =>
+const page = (planA: number | null, planB = 0): string =>
   `<html><head><title>测试商店 - Demo</title></head><body>
     <div class="item"><span class="n">PLAN-A</span>${planA !== null ? `<span class="q">qty ${planA}</span>` : ''}</div>
-    <div class="item"><span class="n">PLAN-B</span><span class="q">qty 0</span></div>
+    <div class="item"><span class="n">PLAN-B</span><span class="q">qty ${planB}</span></div>
   </body></html>`;
 
 function yaml(stateDir: string, port: number, extraSource = ''): string {
@@ -51,7 +51,7 @@ sources:
 ${extraSource}`;
 }
 
-test('App 端到端：本地页面 → 调度 → 状态机 → 事件 → 热重载', async (t: TestContext) => {
+test('App 端到端：本地页面 → 调度 → 勾选监控 → 状态机 → 事件 → 热重载', async (t: TestContext) => {
   let body = page(3);
   let status = 200;
   let hits = 0;
@@ -86,20 +86,34 @@ test('App 端到端：本地页面 → 调度 → 状态机 → 事件 → 热�
   assert.equal(snap.configError, null);
   assert.equal(snap.sources.length, 1);
   assert.equal(snap.sources[0]?.nextRunAt !== null, true);
-  assert.deepEqual(snap.items.map((item) => [item.name, item.status, item.quantity, item.stale]), [
-    ['PLAN-A', 'in_stock', 3, false],
-    ['PLAN-B', 'out_of_stock', 0, false],
+  assert.deepEqual(snap.items.map((item) => [item.name, item.status, item.quantity, item.monitored, item.stale]), [
+    ['PLAN-A', 'in_stock', 3, false, false],
+    ['PLAN-B', 'out_of_stock', 0, false, false],
   ]);
   assert.equal(snap.summary.inStock, 1);
+  assert.equal(snap.summary.monitored, 0);
+  assert.equal(snap.sources[0]?.monitoredCount, 0);
   assert.deepEqual(snap.settings.notifiers, []);
-  assert.deepEqual(events(), [['restock', false]], '未配置通知渠道：事件照记，但标记未送达');
+  assert.deepEqual(events(), [], '默认什么都不监控：有货也只记录状态，不产生事件');
+
+  // 勾选 PLAN-A；它此刻有货，不通知，等缺货后再补货才提醒
+  const planA = snap.items.find((item) => item.name === 'PLAN-A')!;
+  assert.equal(app.setMonitored([planA.key, 'local::nope'], true), 1);
+  assert.equal(app.setMonitored([planA.key], true), 0, '重复勾选不算改动');
+  assert.equal(snap.sources[0]?.vendor, '本地商店', '没写 vendor 时用整个名称');
+  snap = app.snapshot();
+  assert.equal(snap.summary.monitored, 1);
+  assert.equal(snap.sources[0]?.monitoredCount, 1);
+  assert.deepEqual(events(), [['monitor_changed', false]]);
 
   body = page(0);
   await until(() => app.snapshot().items[0]?.status === 'out_of_stock' && types().includes('sold_out'), '售罄被记录');
-  assert.deepEqual(types(), ['restock', 'sold_out']);
+  assert.deepEqual(types(), ['monitor_changed', 'sold_out']);
 
   body = page(5);
-  await until(() => app.snapshot().items[0]?.quantity === 5 && types().filter((type) => type === 'restock').length === 2, '补货被记录');
+  await until(() => app.snapshot().items[0]?.quantity === 5 && types().filter((type) => type === 'restock').length === 1, '补货被记录');
+  assert.deepEqual(types(), ['monitor_changed', 'sold_out', 'restock'], '未配置通知渠道：事件照记，但标记未送达');
+  assert.deepEqual(events().at(-1), ['restock', false]);
 
   status = 503;
   await until(() => (firstSource()?.consecutiveErrors ?? 0) >= 2 && types().includes('source_error'), '连续失败后告警', 6000);
@@ -119,6 +133,32 @@ test('App 端到端：本地页面 → 调度 → 状态机 → 事件 → 热�
     ['source_error', 'source_recovered', 'sold_out'],
   );
 
+  // 取消监控后，缺货 → 有货不再记事件
+  const planB = app.snapshot().items.find((item) => item.name === 'PLAN-B')!;
+  assert.equal(app.setMonitored([planB.key], true), 1);
+  assert.equal(app.setMonitored([planB.key], false), 1);
+  const quietFrom = events().length;
+  body = page(0, 7);
+  let hitNow = hits;
+  await until(() => app.snapshot().items[1]?.quantity === 7 && hits >= hitNow + 6, 'PLAN-B 有货后再轮询几轮');
+  assert.equal(events().length, quietFrom, '取消监控后 PLAN-B 缺货 → 有货不记事件');
+  assert.equal(app.snapshot().summary.monitored, 1, '只剩 PLAN-A 在监控');
+
+  // 选中时已经有货的套餐不通知：只记一条“开始监控”，之后缺货、补货才提醒
+  assert.equal(app.setMonitored([planA.key], false), 1);
+  body = page(6, 7);
+  hitNow = hits;
+  await until(() => app.snapshot().items[0]?.quantity === 6 && hits >= hitNow + 6, '没监控时 PLAN-A 有货，再轮询几轮');
+  assert.equal(types().filter((type) => type === 'restock').length, 1, '没监控时 PLAN-A 补货不记事件');
+  assert.equal(app.setMonitored([planA.key], true), 1);
+  hitNow = hits;
+  await until(() => hits >= hitNow + 6, '选中后再轮询几轮');
+  assert.equal(types().filter((type) => type === 'restock').length, 1, '选中时有货：不通知，也不记补货');
+  body = page(0, 7);
+  await until(() => app.snapshot().items[0]?.status === 'out_of_stock' && types().filter((type) => type === 'sold_out').length === 3, '缺货被记录');
+  body = page(4, 7);
+  await until(() => types().filter((type) => type === 'restock').length === 2, '补货被记录');
+
   // 热重载：新增一个数据源
   writeFileSync(
     configPath,
@@ -131,7 +171,9 @@ test('App 端到端：本地页面 → 调度 → 状态机 → 事件 → 热�
   snap = app.snapshot();
   assert.equal(snap.configError, null);
   assert.deepEqual(snap.sources.map((source) => source.id), ['local', 'second']);
+  assert.deepEqual(snap.sources.map((source) => source.vendor), ['本地商店', '第二个商店']);
   assert.deepEqual(snap.items.filter((item) => item.sourceId === 'second').map((item) => item.name), ['PLAN-A', 'PLAN-B']);
+  assert.equal(app.snapshot().summary.monitored, 1, '新数据源的套餐默认不监控');
 
   // 非法配置：沿用上一份有效配置并上报错误
   writeFileSync(configPath, 'sources: [ { id: "broken" ');

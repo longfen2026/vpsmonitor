@@ -33,6 +33,16 @@ interface PendingNotify {
 
 export const itemKey = (sourceId: string, itemId: string): string => `${sourceId}::${itemId}`;
 
+/**
+ * watch 规则对 "id 名称" 整体做正则匹配。命中的套餐第一次被发现时自动设为监控，
+ * 之后以看板上的勾选为准（取消监控后不会被规则再选回来）。
+ */
+export function matchesWatch(source: Pick<Source, 'watch'>, observation: Pick<Observation, 'id' | 'name'>): boolean {
+  if (!source.watch) return false;
+  const text = `${observation.id} ${observation.name}`;
+  return source.watch.some((pattern) => new RegExp(pattern).test(text));
+}
+
 /** 有数字看数字（≥ minStock 即有货，负数也算缺货）；没数字看 available；都没有就是未知。 */
 export function classify(observation: Pick<Observation, 'quantity' | 'available'>, minStock: number): ItemStatus {
   const { quantity, available } = observation;
@@ -106,6 +116,7 @@ export class Engine {
       const key = itemKey(source.id, observation.id);
       seen.add(key);
       const prev = this.deps.store.getItem(key);
+      const monitored = prev?.monitored ?? matchesWatch(source, observation);
       const item: ItemState = {
         key,
         sourceId: source.id,
@@ -120,13 +131,17 @@ export class Engine {
         changedAt: prev?.changedAt ?? now,
         lastNotifiedAt: prev?.lastNotifiedAt ?? null,
         notifyPending: false,
+        monitored,
       };
+      if (prev && status !== prev.status) item.changedAt = now;
+      this.deps.store.saveItem(item);
+      // 没选中的套餐只更新库存供看板展示，不产生事件和通知
+      if (!monitored) continue;
       if (!prev) {
         if (status === 'in_stock' && this.deps.getConfig().global.on_start === 'notify') {
           toNotify.push({ item, firstSight: true, retry: false });
         }
       } else if (status !== prev.status) {
-        item.changedAt = now;
         if (status === 'in_stock') toNotify.push({ item, firstSight: false, retry: false });
         else if (prev.status === 'in_stock') soldOuts.push(prev);
       } else if (status === 'in_stock') {
@@ -139,16 +154,44 @@ export class Engine {
           toNotify.push({ item, firstSight: false, retry: false });
         }
       }
-      this.deps.store.saveItem(item);
     }
-    // 这一轮没出现的在售套餐视为已售罄（很多商店缺货时直接下架）
+    // 这一轮没出现的在售套餐视为已售罄（很多商店缺货时直接下架）；只有选中的记事件
     for (const stale of this.deps.store.itemsForSource(source.id)) {
       if (seen.has(stale.key) || stale.status !== 'in_stock') continue;
-      soldOuts.push(stale);
+      if (stale.monitored) soldOuts.push(stale);
       this.deps.store.saveItem({ ...stale, status: 'out_of_stock', quantity: null, changedAt: now, notifyPending: false });
     }
     this.deps.store.saveSource(state);
     await this.settle(source, soldOuts, toNotify, rules);
+  }
+
+  /**
+   * 选中 / 取消监控一批套餐（看板上勾选），返回改动数量。
+   * 选中时已经有货的套餐不通知：用户刚在看板上看到它有货，等它缺货后再补货才提醒。
+   */
+  setMonitored(keys: string[], monitored: boolean): number {
+    const changed: ItemState[] = [];
+    for (const key of keys) {
+      const item = this.deps.store.getItem(key);
+      if (item && item.monitored !== monitored) changed.push(item);
+    }
+    if (changed.length === 0) return 0;
+    this.deps.store.setMonitored(
+      changed.map((item) => item.key),
+      monitored,
+    );
+    for (const item of changed) {
+      // 取消后不再补发之前失败的通知；重新选中时也不补发旧的
+      if (item.notifyPending) this.deps.store.saveItem({ ...item, monitored, notifyPending: false });
+    }
+    const names = changed.slice(0, 5).map((item) => item.name).join('、');
+    const more = changed.length > 5 ? ` 等 ${changed.length} 个套餐` : '';
+    this.record(changed[0]!.sourceId, {
+      type: 'monitor_changed',
+      message: `${monitored ? '开始监控' : '取消监控'}：${names}${more}`,
+      notified: false,
+    });
+    return changed.length;
   }
 
   private async settle(
@@ -162,7 +205,7 @@ export class Engine {
         ? await this.deps.send({ title: `已售罄 · ${source.name}`, lines: soldOuts.map((item) => `• ${item.name}`), url: source.url }, source)
         : null;
       for (const item of soldOuts) {
-        this.record(source, {
+        this.record(source.id, {
           type: 'sold_out',
           itemName: item.name,
           message: `售罄：${item.name}`,
@@ -186,7 +229,7 @@ export class Engine {
         else log.debug(`补发通知仍失败 ${source.name} / ${item.name}: ${outcome.error}`);
         continue;
       }
-      this.record(source, {
+      this.record(source.id, {
         type: 'restock',
         itemName: item.name,
         quantity: item.quantity,
@@ -220,7 +263,7 @@ export class Engine {
             source,
           )
         : null;
-      this.record(source, {
+      this.record(source.id, {
         type: 'source_error',
         message: `监控异常：${source.name} 连续 ${state.consecutiveErrors} 次检查失败（${result.error}）`,
         notified: outcome?.ok ?? false,
@@ -238,7 +281,7 @@ export class Engine {
     message: OutgoingMessage | null,
   ): Promise<void> {
     const outcome = message ? await this.deps.send(message, source) : null;
-    this.record(source, {
+    this.record(source.id, {
       type: input.type,
       message: input.message,
       notified: outcome?.ok ?? false,
@@ -247,7 +290,7 @@ export class Engine {
   }
 
   private record(
-    source: Source,
+    sourceId: string,
     input: Pick<EventInput, 'type' | 'message' | 'notified'> & Partial<Pick<EventInput, 'itemName' | 'quantity' | 'notifyError'>>,
   ): void {
     const event = this.deps.store.addEvent({
@@ -256,7 +299,7 @@ export class Engine {
       notifyError: null,
       ...input,
       ts: this.now(),
-      sourceId: source.id,
+      sourceId,
     });
     log.info(event.message, { type: event.type, notified: event.notified });
     if (event.notifyError) log.error(`通知未送达: ${event.notifyError}`);

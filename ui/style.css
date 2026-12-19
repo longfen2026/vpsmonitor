@@ -174,6 +174,14 @@ button {
   color: var(--vermilion);
 }
 
+.counter-monitored dd {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--vermilion);
+  text-decoration-thickness: 3px;
+  text-underline-offset: 8px;
+}
+
 .counter-error dd {
   color: var(--ink);
 }
@@ -289,6 +297,40 @@ input[type="search"]:focus {
   cursor: progress;
 }
 
+/* ---------- 选择提示 ---------- */
+.hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  margin: 14px 40px 0;
+  padding: 12px 16px;
+  border: 1px dashed var(--vermilion);
+  background: var(--vermilion-soft);
+  color: var(--ink-2);
+  font-size: 13.5px;
+}
+
+.hint[hidden] {
+  display: none;
+}
+
+.hint strong {
+  margin-right: 6px;
+  color: var(--ink);
+}
+
+/* 一个空着的勾选框，提示去哪里点 */
+.hint-mark {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  border: 1.5px solid var(--vermilion);
+  border-radius: 2px;
+  background: #fff;
+  animation: blink 1.6s steps(2, start) infinite;
+}
+
 /* ---------- 主体 ---------- */
 .board {
   display: grid;
@@ -298,10 +340,9 @@ input[type="search"]:focus {
   align-items: start;
 }
 
-.sources {
+.vendors {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
-  gap: 18px;
+  gap: 38px;
 }
 
 .empty {
@@ -313,6 +354,48 @@ input[type="search"]:focus {
   border: 1px dashed var(--hairline);
 }
 
+/* 厂商分区 */
+.vendor-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0 2px 10px;
+  border-bottom: 3px double var(--ink);
+}
+
+.vendor-head h2 {
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: 0.04em;
+}
+
+.vendor-meta {
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.vendor-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+
+.vendor-actions .ghost {
+  margin-left: 0;
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(460px, 1fr));
+  gap: 18px;
+  padding-top: 18px;
+}
+
 .card {
   display: flex;
   flex-direction: column;
@@ -320,8 +403,12 @@ input[type="search"]:focus {
   border: 1px solid var(--hairline);
   border-top: 3px double var(--ink);
   box-shadow: 2px 3px 0 rgba(31, 27, 22, 0.06);
+}
+
+/* 入场动画只在打开页面时播一次，之后筛选、勾选引起的重排不再闪 */
+.is-entering .card,
+.is-entering .fold {
   animation: rise 0.45s cubic-bezier(0.2, 0.7, 0.2, 1) both;
-  animation-delay: calc(var(--i, 0) * 35ms);
 }
 
 .card.is-error {
@@ -336,21 +423,13 @@ input[type="search"]:focus {
   padding: 14px 16px 10px;
 }
 
-.card-site {
-  display: block;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  letter-spacing: 0.18em;
-  text-transform: uppercase;
-  color: var(--ink-3);
-}
-
 .card-head h3 {
+  flex: 1 1 auto;
+  min-width: 0;
   font-family: var(--font-display);
   font-size: 20px;
   font-weight: 600;
   line-height: 1.25;
-  margin-top: 2px;
 }
 
 .card-head h3 small {
@@ -369,9 +448,10 @@ input[type="search"]:focus {
   transform: rotate(-4deg);
 }
 
-.card-head > div:first-child {
-  flex: 1 1 auto;
-  min-width: 0;
+.card-head h3 small.chip-watch {
+  border-color: var(--ink);
+  color: var(--ink);
+  transform: none;
 }
 
 .card-state {
@@ -394,21 +474,25 @@ input[type="search"]:focus {
   vertical-align: 1px;
 }
 
-.card[data-status="ok"] .state-light {
+.card[data-status="ok"] .state-light,
+.fold[data-status="ok"] .state-light {
   background: var(--moss);
 }
 
-.card[data-status="error"] .state-light {
+.card[data-status="error"] .state-light,
+.fold[data-status="error"] .state-light {
   background: var(--amber);
 }
 
-.card[data-status="error"] .card-state {
+.card[data-status="error"] .card-state,
+.fold[data-status="error"] .fold-state {
   color: var(--amber);
 }
 
 .card-tools {
   display: flex;
-  gap: 14px;
+  flex-wrap: wrap;
+  gap: 4px 14px;
   padding: 0 16px 10px;
   font-size: 12px;
 }
@@ -457,6 +541,7 @@ input[type="search"]:focus {
   font-weight: 400;
   letter-spacing: 0.14em;
   text-align: left;
+  white-space: nowrap;
   color: var(--ink-3);
   border-top: 1px solid var(--rule);
   border-bottom: 1px solid var(--rule);
@@ -472,22 +557,28 @@ input[type="search"]:focus {
   border-bottom: 0;
 }
 
+.items .col-watch {
+  width: 48px;
+  padding-left: 14px;
+  padding-right: 2px;
+}
+
 .items .col-status {
-  width: 72px;
+  width: 84px;
 }
 
 .items .col-qty {
-  width: 64px;
+  width: 56px;
   text-align: right;
 }
 
 .items .col-price {
-  width: 112px;
+  width: 104px;
   text-align: right;
 }
 
 .items .col-buy {
-  width: 64px;
+  width: 60px;
   text-align: right;
 }
 
@@ -507,6 +598,13 @@ input[type="search"]:focus {
   word-break: break-all;
 }
 
+.items td.no-rows {
+  padding: 14px 8px;
+  color: var(--ink-3);
+  font-family: var(--font-display);
+  font-size: 14px;
+}
+
 .items td.qty,
 .items td.price {
   font-family: var(--font-mono);
@@ -524,7 +622,8 @@ input[type="search"]:focus {
   background: var(--vermilion-soft);
 }
 
-.items tr.in_stock td:first-child {
+.items tr.in_stock td:first-child,
+.items tr.is-monitored td:first-child {
   box-shadow: inset 3px 0 0 var(--vermilion);
 }
 
@@ -533,8 +632,80 @@ input[type="search"]:focus {
   font-weight: 700;
 }
 
+/* 选了监控的套餐名称加重，没选的淡一点 */
+.items tr.is-monitored td.name {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.items tr:not(.is-monitored):not(.in_stock) td.name {
+  color: var(--ink-2);
+}
+
 .items tr.is-fresh td {
   animation: flash 1.6s ease-out 3;
+}
+
+/* 监控勾选框：真正的 input 透明地盖在上面，点击区域比方框大一圈 */
+.watch {
+  position: relative;
+  display: inline-flex;
+  margin: -5px;
+  padding: 5px;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.watch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.watch-box {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border: 1.5px solid var(--ink-2);
+  border-radius: 2px;
+  background: #fff;
+  transition:
+    background 0.12s,
+    border-color 0.12s;
+}
+
+.watch-box::after {
+  content: "";
+  display: block;
+  width: 8px;
+  height: 4px;
+  margin: 4px 0 0 3px;
+  border-left: 2px solid var(--paper);
+  border-bottom: 2px solid var(--paper);
+  transform: rotate(-45deg) scale(0);
+  transition: transform 0.12s;
+}
+
+.watch input:checked + .watch-box {
+  background: var(--vermilion);
+  border-color: var(--vermilion);
+}
+
+.watch input:checked + .watch-box::after {
+  transform: rotate(-45deg) scale(1);
+}
+
+.watch:hover .watch-box {
+  border-color: var(--vermilion);
+}
+
+.watch input:focus-visible + .watch-box {
+  outline: 2px solid var(--vermilion);
+  outline-offset: 2px;
 }
 
 .status-text {
@@ -565,6 +736,69 @@ input[type="search"]:focus {
 .buy {
   font-size: 12px;
   color: var(--ink-2);
+}
+
+/* 折叠起来的分组：一行一个，点开成卡片 */
+.folds {
+  margin-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.fold {
+  display: grid;
+  grid-template-columns: 12px fit-content(300px) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px 7px 8px;
+  border-bottom: 1px dotted var(--rule);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s;
+}
+
+.fold:hover {
+  background: var(--card);
+}
+
+.fold:focus-visible {
+  outline: 2px solid var(--vermilion);
+  outline-offset: -2px;
+}
+
+.fold-mark {
+  color: var(--vermilion);
+  font-size: 11px;
+}
+
+.fold:hover .fold-mark {
+  margin-left: 3px;
+}
+
+.fold-name,
+.fold-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fold-name {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.fold-meta {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+.fold-state {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-2);
+  white-space: nowrap;
 }
 
 /* ---------- 动态栏 ---------- */
@@ -662,6 +896,10 @@ input[type="search"]:focus {
 
 .event[data-type="source_recovered"] .tag {
   color: var(--moss);
+}
+
+.event[data-type="monitor_changed"] .tag {
+  color: var(--ink-2);
 }
 
 .event .note {
@@ -829,13 +1067,29 @@ input[type="search"]:focus {
   }
   .toolbar,
   .board,
-  .banner {
+  .banner,
+  .hint {
     padding-left: 20px;
     padding-right: 20px;
     margin-left: 0;
     margin-right: 0;
   }
-  .sources {
+  .hint {
+    margin-top: 12px;
+    padding-top: 10px;
+    padding-bottom: 10px;
+  }
+  .cards {
     grid-template-columns: 1fr;
+  }
+  .vendor-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .fold {
+    grid-template-columns: 12px minmax(0, 1fr) auto;
+  }
+  .fold-meta {
+    display: none;
   }
 }
