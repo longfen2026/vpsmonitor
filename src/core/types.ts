@@ -30,7 +30,10 @@ export interface ItemState {
   lastNotifiedAt: number | null;
   /** 上一次补货通知发送失败，下一轮仍在有货时补发 */
   notifyPending: boolean;
-  /** 是否选中监控。页面上的套餐全部入库以便在看板上挑选，但只有选中的才产生补货/售罄事件和通知 */
+  /**
+   * 是否选中监控。页面上的套餐全部入库以便在看板上挑选，但只有选中的才产生补货/售罄事件和通知。
+   * 一个数据源下没有任何 monitored 的套餐时，调度器会暂停抓取它。
+   */
   monitored: boolean;
 }
 

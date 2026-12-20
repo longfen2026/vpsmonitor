@@ -204,6 +204,62 @@ test('Scheduler：连续失败按指数退避，trigger 立即执行，sync 增�
   assert.equal(calls.new, again, 'stop 后不再执行');
 });
 
+test('Scheduler：skipped 不计失败也不回调 onCycle，trigger 以 force 执行', async (t) => {
+  const config = makeConfig({
+    global: { min_interval: '5ms', host_gap: '1ms' },
+    sources: [
+      { id: 'idle', name: 'Idle', type: 'html', url: 'https://h.com/idle', interval: '30s', items: { selector: '.i', name: '.n' } },
+    ],
+  });
+  const calls: Array<{ at: number; force: boolean }> = [];
+  const cycles: string[] = [];
+  let skipping = true;
+  const scheduler = new Scheduler({
+    getSources: () => config.sources,
+    getConfig: () => config,
+    execute: async (_source, _signal, opts) => {
+      calls.push({ at: Date.now(), force: opts.force });
+      return skipping && !opts.force ? 'skipped' : 'ok';
+    },
+    onCycle: (id) => cycles.push(id),
+  });
+  t.after(() => scheduler.stop());
+  scheduler.start();
+  await until(() => calls.length >= 1, 1500);
+  assert.equal(calls[0]?.force, false);
+  assert.equal(cycles.length, 0, '跳过不算一轮检查，不通知看板');
+  assert.equal(scheduler.status('idle')?.failures, 0, '跳过不增加失败数');
+
+  // 手动触发：即使仍满足跳过的条件也要真的执行一次，并清掉失败数
+  skipping = true;
+  assert.equal(scheduler.trigger('idle'), true);
+  await until(() => calls.length >= 2, 1500);
+  assert.equal(calls[1]?.force, true, '触发的那一轮带 force');
+  assert.equal(cycles.length, 1, '真正执行了才回调 onCycle');
+  assert.equal(scheduler.status('idle')?.failures, 0);
+
+  // 有监控项后不再跳过：之后的轮次照常执行
+  skipping = false;
+  assert.equal(scheduler.trigger('idle'), true);
+  await until(() => cycles.length >= 2, 1500);
+  assert.equal(scheduler.status('idle')?.failures, 0);
+});
+
+test('Store：hasMonitored 按数据源判断有没有选中监控的套餐', (t) => {
+  const { store } = tempStore(t);
+  store.saveItem(item({ key: 's1::a', monitored: true }));
+  store.saveItem(item({ key: 's1::b' }));
+  store.saveItem(item({ key: 's2::c', sourceId: 's2', itemId: 'c' }));
+  assert.equal(store.hasMonitored('s1'), true);
+  assert.equal(store.hasMonitored('s2'), false);
+  assert.equal(store.hasMonitored('missing'), false);
+
+  store.setMonitored(['s1::a'], false);
+  assert.equal(store.hasMonitored('s1'), false, '取消后不再有监控项');
+  store.setMonitored(['s2::c'], true);
+  assert.equal(store.hasMonitored('s2'), true);
+});
+
 /** 轮询直到条件成立；超时抛错。时序类测试用它代替固定等待。 */
 async function until(condition: () => boolean, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;

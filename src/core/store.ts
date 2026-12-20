@@ -172,6 +172,14 @@ export class Store {
     return changed;
   }
 
+  /** 这个数据源下有没有选中监控的套餐；调度器靠它决定还要不要继续轮询。 */
+  hasMonitored(sourceId: string): boolean {
+    const row = this.db
+      .prepare('SELECT 1 AS hit FROM item_state WHERE source_id = ? AND monitored = 1 LIMIT 1')
+      .get(sourceId) as Row | undefined;
+    return row !== undefined;
+  }
+
   itemsForSource(sourceId: string): ItemState[] {
     return (this.db.prepare(`SELECT ${ITEM_COLUMNS} FROM item_state WHERE source_id = ?`).all(sourceId) as Row[]).map(toItem);
   }

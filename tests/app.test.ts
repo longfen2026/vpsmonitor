@@ -144,20 +144,33 @@ test('App 端到端：本地页面 → 调度 → 勾选监控 → 状态机 →
   assert.equal(events().length, quietFrom, '取消监控后 PLAN-B 缺货 → 有货不记事件');
   assert.equal(app.snapshot().summary.monitored, 1, '只剩 PLAN-A 在监控');
 
-  // 选中时已经有货的套餐不通知：只记一条“开始监控”，之后缺货、补货才提醒
+  // 取消全部监控：数据源暂停轮询，不再发请求，页面变化也不记事件
   assert.equal(app.setMonitored([planA.key], false), 1);
-  body = page(6, 7);
+  await until(() => app.snapshot().sources[0]?.polling === false, '没有监控项后暂停轮询');
+  assert.equal(app.snapshot().summary.monitored, 0);
+  await sleep(150);
   hitNow = hits;
-  await until(() => app.snapshot().items[0]?.quantity === 6 && hits >= hitNow + 6, '没监控时 PLAN-A 有货，再轮询几轮');
-  assert.equal(types().filter((type) => type === 'restock').length, 1, '没监控时 PLAN-A 补货不记事件');
+  body = page(3, 3);
+  await sleep(300);
+  assert.equal(hits, hitNow, '暂停轮询后不再发请求');
+
+  // 重新勾选：立即抓一次，状态跟上后恢复轮询（PLAN-A 缺货 → 有货记为补货）
+  const restocks = () => types().filter((type) => type === 'restock');
   assert.equal(app.setMonitored([planA.key], true), 1);
+  await until(() => app.snapshot().sources[0]?.polling === true, '勾选后恢复轮询');
+  await until(() => app.snapshot().items[0]?.status === 'in_stock' && restocks().length === 2, '勾选后立即检查并记补货');
+  assert.equal(app.snapshot().items[0]?.quantity, 3);
+
+  // 选中时已经有货的套餐不通知：只记一条“开始监控”，之后缺货、补货才提醒
+  assert.equal(app.setMonitored([planB.key], true), 1, 'PLAN-B 此刻有货');
   hitNow = hits;
-  await until(() => hits >= hitNow + 6, '选中后再轮询几轮');
-  assert.equal(types().filter((type) => type === 'restock').length, 1, '选中时有货：不通知，也不记补货');
+  await until(() => hits >= hitNow + 6, '选中时已经有货，再轮询几轮');
+  assert.equal(restocks().length, 2, '选中时有货：不通知，也不记补货');
+  assert.equal(app.setMonitored([planB.key], false), 1);
   body = page(0, 7);
   await until(() => app.snapshot().items[0]?.status === 'out_of_stock' && types().filter((type) => type === 'sold_out').length === 3, '缺货被记录');
   body = page(4, 7);
-  await until(() => types().filter((type) => type === 'restock').length === 2, '补货被记录');
+  await until(() => restocks().length === 3, '补货被记录');
 
   // 热重载：新增一个数据源
   writeFileSync(

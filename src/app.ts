@@ -4,7 +4,7 @@ import { ConfigLoader } from './config/loader.ts';
 import { ConfigError, vendorOf, type Config, type Source } from './config/schema.ts';
 import { runCheck } from './core/checkers/index.ts';
 import { Engine } from './core/engine.ts';
-import { Scheduler } from './core/scheduler.ts';
+import { Scheduler, type CheckOutcome } from './core/scheduler.ts';
 import { Store } from './core/store.ts';
 import type { EventRecord, ItemState, SourceState } from './core/types.ts';
 import { log } from './log.ts';
@@ -39,6 +39,8 @@ export interface SourceRow extends SourceState {
   /** 页面上没有库存数字的套餐数 */
   unknownCount: number;
   monitoredCount: number;
+  /** 调度器是否还在真的抓取这个源：没有监控项（且已经抓到过套餐）时为 false，暂停轮询 */
+  polling: boolean;
 }
 
 export interface ItemRow extends ItemState {
@@ -135,7 +137,7 @@ export class App {
     this.scheduler = new Scheduler({
       getSources: () => this.applied.sources,
       getConfig: () => this.applied,
-      execute: (source, signal) => this.check(source, signal),
+      execute: (source, signal, opts) => this.check(source, signal, opts),
       onCycle: () => this.notifyStatus(),
       now: this.now,
     });
@@ -145,8 +147,21 @@ export class App {
     return this.applied;
   }
 
-  /** 抓取一次并交给引擎处理；不经过调度器，CLI 的 check 和看板的“立即检查”也走这里。 */
-  async check(source: Source, signal?: AbortSignal): Promise<'ok' | 'error'> {
+  /**
+   * 某个数据源是否还在真正轮询：只有选中了监控套餐的源才持续抓取。
+   * 从没抓到过套餐的源（新加的、或者一直失败的）继续试，否则用户永远没机会勾选。
+   */
+  isPolling(sourceId: string): boolean {
+    if (this.store.hasMonitored(sourceId)) return true;
+    return this.store.getSource(sourceId).lastOkAt === null;
+  }
+
+  /**
+   * 抓取一次并交给引擎处理；不经过调度器，CLI 的 check 和看板的“立即检查”也走这里。
+   * 调度器定时轮询时，没有监控项且已抓到过套餐的源直接跳过，不发请求。
+   */
+  async check(source: Source, signal?: AbortSignal, opts: { force?: boolean } = {}): Promise<CheckOutcome> {
+    if (opts.force !== true && !this.isPolling(source.id)) return 'skipped';
     const result = await runCheck(source, { config: this.applied, signal });
     if (!result.ok && signal?.aborted) {
       // 停止过程中被取消的检查不算失败，不写状态
@@ -158,10 +173,22 @@ export class App {
     return result.ok ? 'ok' : 'error';
   }
 
-  /** 看板勾选：选中 / 取消监控一批套餐（key 为 "sourceId::itemId"），返回改动数量。 */
+  /**
+   * 看板勾选：选中 / 取消监控一批套餐（key 为 "sourceId::itemId"），返回改动数量。
+   * 刚选中的源如果正因没有监控项而暂停，立刻抓一次把状态补齐（也顺带恢复轮询）。
+   */
   setMonitored(keys: string[], monitored: boolean): number {
     const changed = this.engine.setMonitored(keys, monitored);
-    if (changed > 0) this.notifyStatus();
+    if (changed > 0) {
+      // 勾选后立刻检查一次：暂停轮询的源要马上补状态，正常轮询的源也提前一轮
+      if (monitored) {
+        const sourceIds = new Set(keys.map((key) => key.slice(0, Math.max(0, key.indexOf('::')))));
+        for (const sourceId of sourceIds) {
+          if (sourceId !== '') this.scheduler.trigger(sourceId);
+        }
+      }
+      this.notifyStatus();
+    }
     return changed;
   }
 
@@ -244,6 +271,7 @@ export class App {
         inStockCount: sourceItems.filter((item) => item.status === 'in_stock').length,
         unknownCount: sourceItems.filter((item) => item.status === 'unknown').length,
         monitoredCount: sourceItems.filter((item) => item.monitored).length,
+        polling: this.isPolling(source.id),
       };
     });
     const lastOkAtBySource = new Map(sources.map((source) => [source.id, source.lastOkAt]));

@@ -2,11 +2,16 @@ import type { Config, Source } from '../config/schema.ts';
 import { log } from '../log.ts';
 import { AbortError, isAbort, Semaphore, sleep } from './async.ts';
 
+export type CheckOutcome = 'ok' | 'error' | 'skipped';
+
 export interface SchedulerDeps {
   getSources: () => Source[];
   getConfig: () => Config;
-  /** 执行一次检查；返回 'error' 时调度器按指数退避拉长下一轮间隔。停止时通过 signal 取消在途请求。 */
-  execute: (source: Source, signal: AbortSignal) => Promise<'ok' | 'error'>;
+  /**
+   * 执行一次检查；返回 'error' 时调度器按指数退避拉长下一轮间隔，'skipped'（没有监控项，没发请求）
+   * 不计失败、也不回调 onCycle。force 表示这是用户手动触发的检查，不能跳过。停止时通过 signal 取消在途请求。
+   */
+  execute: (source: Source, signal: AbortSignal, opts: { force: boolean }) => Promise<CheckOutcome>;
   /** 每轮检查结束后回调，用于看板刷新 */
   onCycle?: (sourceId: string) => void;
   now?: () => number;
@@ -27,6 +32,8 @@ interface Loop {
   failures: number;
   nextRunAt: number;
   running: boolean;
+  /** 下一轮是被 trigger 唤醒的：执行时要求不能跳过 */
+  force: boolean;
   wake: (() => void) | undefined;
 }
 
@@ -80,6 +87,8 @@ export class Scheduler {
     if (!loop || loop.running || this.stopping) return false;
     const wake = loop.wake;
     if (!wake) return false;
+    // 手动触发：即使这个源当前没有监控项也要真的抓一次（用来刷新套餐列表）
+    loop.force = true;
     wake();
     return true;
   }
@@ -104,6 +113,7 @@ export class Scheduler {
       failures: 0,
       nextRunAt: this.now(),
       running: false,
+      force: false,
       wake: undefined,
     };
     loop.done = this.run(loop);
@@ -122,12 +132,14 @@ export class Scheduler {
     const { signal } = loop.abort;
     while (!signal.aborted) {
       loop.running = true;
-      let outcome: 'ok' | 'error' = 'ok';
+      let outcome: CheckOutcome = 'ok';
+      const force = loop.force;
+      loop.force = false;
       try {
         await this.respectHostGap(loop.source, signal);
         await this.semaphore.acquire(signal);
         try {
-          outcome = await this.deps.execute(loop.source, signal);
+          outcome = await this.deps.execute(loop.source, signal, { force });
         } finally {
           this.semaphore.release();
         }
@@ -137,10 +149,13 @@ export class Scheduler {
         log.error(`检查过程异常 ${loop.source.name}: ${err instanceof Error ? err.message : String(err)}`);
         outcome = 'error';
       }
-      loop.failures = outcome === 'ok' ? 0 : loop.failures + 1;
+      // 跳过（这个源没有监控项）既不算失败，也不通知看板，只是按正常节奏等待下一轮
+      if (outcome !== 'skipped') {
+        loop.failures = outcome === 'ok' ? 0 : loop.failures + 1;
+        this.deps.onCycle?.(loop.source.id);
+      }
       loop.running = false;
       loop.nextRunAt = this.now() + this.delayFor(loop);
-      this.deps.onCycle?.(loop.source.id);
       // 检查期间收到停止信号的话，abort 事件已经发过，waitUntil 等不到它，这里直接退出
       if (signal.aborted) break;
       try {

@@ -43,6 +43,8 @@ interface SourceRow {
   inStockCount: number;
   unknownCount: number;
   monitoredCount: number;
+  /** 是否还在轮询；没有监控任何套餐的分组会暂停抓取 */
+  polling: boolean;
 }
 
 interface Snapshot {
@@ -250,7 +252,11 @@ function recount(snap: Snapshot): void {
     bySource.set(item.sourceId, (bySource.get(item.sourceId) ?? 0) + 1);
   }
   snap.summary.monitored = total;
-  for (const source of snap.sources) source.monitoredCount = bySource.get(source.id) ?? 0;
+  for (const source of snap.sources) {
+    source.monitoredCount = bySource.get(source.id) ?? 0;
+    // 刚勾上 / 刚取消的分组先按本地状态标注，等服务端结果回来再校正
+    source.polling = source.monitoredCount > 0 || source.itemCount === 0 || source.lastOkAt === null;
+  }
 }
 
 async function loadStatus(): Promise<boolean> {
@@ -424,6 +430,13 @@ function computeView(): VendorView[] {
 
 function stateParts(source: SourceRow): string[] {
   const parts: string[] = [];
+  if (!source.polling) {
+    parts.push('未监控任何套餐，已暂停轮询');
+    parts.push(
+      `<span data-rel="${source.lastAttemptAt ?? ''}">${esc(rel(source.lastAttemptAt, renderedAt))}</span>`,
+    );
+    return parts;
+  }
   if (source.status === 'pending') parts.push('等待首次检查');
   else if (source.status === 'error') parts.push(`连续失败 ${source.consecutiveErrors} 次`);
   else parts.push('正常');
@@ -453,8 +466,8 @@ function vendorSection(vendor: VendorView): string {
   const folds = vendor.sources.filter((entry) => !entry.expanded);
   const sourceElement = (entry: SourceView): string =>
     entry.expanded
-      ? `<article class="card${entry.source.status === 'error' ? ' is-error' : ''}" data-source="${esc(entry.source.id)}" data-status="${entry.source.status}">${cardInner(entry)}</article>`
-      : `<div class="fold" data-source="${esc(entry.source.id)}" data-status="${entry.source.status}" role="button" tabindex="0" aria-expanded="false">${foldInner(entry)}</div>`;
+      ? `<article class="card${entry.source.status === 'error' ? ' is-error' : ''}" data-source="${esc(entry.source.id)}" data-status="${entry.source.status}" data-polling="${entry.source.polling ? '1' : '0'}">${cardInner(entry)}</article>`
+      : `<div class="fold" data-source="${esc(entry.source.id)}" data-status="${entry.source.status}" data-polling="${entry.source.polling ? '1' : '0'}" role="button" tabindex="0" aria-expanded="false">${foldInner(entry)}</div>`;
   return `<section class="vendor" data-vendor="${esc(vendor.name)}">
     <header class="vendor-head">
       <div>
@@ -498,6 +511,7 @@ function cardInner(entry: SourceView): string {
   const { source, rows } = entry;
   const chips =
     (source.monitoredCount > 0 ? ` <small class="chip-watch">监控 ${source.monitoredCount}</small>` : '') +
+    (source.polling ? '' : ' <small class="chip-paused">已暂停</small>') +
     (source.inStockCount > 0 ? ` <small>有货 ${source.inStockCount}</small>` : '');
   const error = source.lastError && source.status === 'error' ? `<div class="card-error">${esc(source.lastError)}</div>` : '';
   const empty = source.status === 'pending' ? '等待首次检查' : '没有解析到套餐';
@@ -525,8 +539,9 @@ function cardInner(entry: SourceView): string {
 
 function foldInner(entry: SourceView): string {
   const { source } = entry;
-  const state =
-    source.status === 'pending'
+  const state = !source.polling
+    ? '已暂停轮询'
+    : source.status === 'pending'
       ? '等待首次检查'
       : source.status === 'error'
         ? `连续失败 ${source.consecutiveErrors} 次`
@@ -561,6 +576,7 @@ function sourceSignature(entry: SourceView): string {
     source.monitoredCount,
     source.inStockCount,
     source.unknownCount,
+    source.polling,
     entry.rows.map((row) => [row.key, row.status, row.quantity, row.stale, row.monitored, row.price, row.url]),
   ]);
 }
@@ -607,6 +623,7 @@ function renderBoard(): void {
         const element = root.querySelector<HTMLElement>(`[data-source="${CSS.escape(entry.source.id)}"]`);
         if (!element) continue;
         element.dataset.status = entry.source.status;
+        element.dataset.polling = entry.source.polling ? '1' : '0';
         element.innerHTML = entry.expanded ? cardInner(entry) : foldInner(entry);
       }
     }

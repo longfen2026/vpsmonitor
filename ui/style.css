@@ -462,6 +462,13 @@ input[type="search"]:focus {
   transform: none;
 }
 
+.card-head h3 small.chip-paused {
+  border-color: var(--ink-3);
+  color: var(--ink-3);
+  border-style: dashed;
+  transform: none;
+}
+
 .card-state {
   flex: 0 1 auto;
   max-width: 60%;
@@ -495,6 +502,18 @@ input[type="search"]:focus {
 .card[data-status="error"] .card-state,
 .fold[data-status="error"] .fold-state {
   color: var(--amber);
+}
+
+/* 没有监控项的分组暂停轮询：状态灯变淡、文案用次要色，避免误以为是故障 */
+.card[data-polling="0"] .state-light,
+.fold[data-polling="0"] .state-light {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--ink-3);
+}
+
+.card[data-polling="0"] .card-state,
+.fold[data-polling="0"] .fold-state {
+  color: var(--ink-3);
 }
 
 .card-tools {
