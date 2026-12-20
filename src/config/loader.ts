@@ -28,7 +28,7 @@ export function expandEnv<T>(value: T, env: NodeJS.ProcessEnv = process.env): T 
   };
   const expanded = walk(value);
   if (missing.size > 0) {
-    throw new ConfigError(`缺少环境变量: ${[...missing].join(', ')}（写进 .env 或容器环境变量即可）`);
+    throw new ConfigError(`缺少环境变量: ${[...missing].join(', ')}（容器环境变量或 shell 里设置后重启即可）`);
   }
   return expanded as T;
 }

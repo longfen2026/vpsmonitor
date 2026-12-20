@@ -1,4 +1,8 @@
-# vpsmonitor 配置。保存后自动热重载；密钥用 ${变量名} 从 .env / 环境变量读取，不要把密钥写进这个文件。
+# vpsmonitor 配置。保存后自动热重载，也可以直接在看板工具栏的「配置」里改。
+#
+# Telegram、看板访问令牌都在看板的「通知设置」和首次运行向导里填（存在状态库，优先于这个文件），
+# 不需要把密钥写进这里。
+# 字符串里的 ${变量名} 会从容器的环境变量读取，${变量名:-默认值} 在未设置时用默认值。
 #
 # Docker 镜像内置了这份文件的副本，不映射配置也能按这里的默认值运行。
 # 要修改时，把宿主机上含 config.yaml 的目录映射到容器的 /app/config（会盖掉内置的那份），见 README。
@@ -20,12 +24,12 @@ notify:
   error_after: 3 # 连续失败几次算异常
 
 notifications:
-  telegram:
-    # 都留空则不启用 Telegram
-    bot_token: ${TELEGRAM_BOT_TOKEN:-}
-    chat_id: ${TELEGRAM_CHAT_ID:-}
-    # 国内机器访问 Telegram 需要的 HTTP 代理
-    proxy: ${TELEGRAM_PROXY:-}
+  # Telegram 在看板工具栏的「通知设置」里填，存进状态库，优先级高于这里。要写死在这份文件里就取消注释：
+  # telegram:
+  #   bot_token: '123456789:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+  #   chat_id: '@my_channel'
+  #   # 国内机器访问 Telegram 需要的 HTTP 代理
+  #   proxy: http://127.0.0.1:7890
   # 通用 Webhook：POST JSON（title / text / lines / url / timestamp），可接 Bark、飞书、钉钉、ntfy 等
   # webhook:
   #   - name: my-hook
@@ -39,8 +43,9 @@ web:
   enabled: true
   host: 0.0.0.0
   port: 8080
-  # 看板访问令牌；留空则不需要鉴权。端口暴露到公网时务必设置
-  token: ${WEB_TOKEN:-}
+  # 看板访问令牌；留空则由第一次打开看板时的向导设置（存在状态库，即时生效）。
+  # 端口暴露到公网时务必设置
+  token: ''
 
 # ---------- 取值规则 ----------
 # selector  匹配每个套餐卡片

@@ -27,9 +27,10 @@ docker run -d --name vpsmonitor -p 8080:8080 -v vpsmonitor-data:/data ghcr.io/lo
 用 Docker Compose（克隆本仓库后）：
 
 ```bash
-cp .env.example .env      # 可选：要发 Telegram 通知时填写
 docker compose up -d      # 自动拉取上面的镜像；想从源码构建就加 --build
 ```
+
+不需要另建 `.env`：访问令牌和 Telegram 都在第一次打开看板时（以及工具栏的「通知设置」里）填写。
 
 镜像第一次发布后默认是私有的：拉取前先到 GitHub 的 Packages 页面把这个镜像改成 Public，或者用带 `read:packages` 权限的 token 执行 `docker login ghcr.io`。
 
@@ -39,10 +40,10 @@ docker compose up -d      # 自动拉取上面的镜像；想从源码构建就�
 | --- | --- | --- |
 | 配置 | 镜像内置的 `config/config.yaml`（就是本仓库这份） | 映射自己的配置文件，见下一节 |
 | 状态库 | `/data`，勾选、监控状态、事件都在这里 | 挂一个卷到 `/data`。不挂也能跑，但状态存在匿名卷里，容器删除后就没了 |
-| 时区 | `Asia/Shanghai` | `-e TZ=America/New_York`；Compose 里在 `.env` 写 `TZ=...`，或 `TZ=America/New_York docker compose up -d` |
+| 时区 | `Asia/Shanghai` | `-e TZ=America/New_York`；Compose 里改 `environment.TZ`，或 `TZ=America/New_York docker compose up -d` |
 | 看板端口 | 容器内 `8080` | 只改宿主机端口：`-p 9080:8080`，Compose 里设 `VPSMONITOR_PORT=9080`。改容器内端口要改配置的 `web.port` |
-| 通知渠道 | 未配置，只记录到看板和事件流 | 看板「通知设置」里填写（推荐），或环境变量 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`、`TELEGRAM_PROXY`，或 `--env-file .env` |
-| 看板令牌 | 首次打开看板时设置 | 首次打开的向导会要求设置；也可以 `-e WEB_TOKEN=...`（写进配置的 `web.token`，需要重启） |
+| 通知渠道 | 未配置，只记录到看板和事件流 | 看板「通知设置」里填写（Telegram 账号、代理等），保存后立即生效 |
+| 看板令牌 | 首次打开看板时设置 | 首次打开的向导会要求设置，存进状态库即时生效 |
 
 ### 使用自己的配置文件
 
@@ -65,13 +66,12 @@ docker compose up -d      # 自动拉取上面的镜像；想从源码构建就�
 1. **设置访问令牌**：至少 4 位、不含空白字符。状态库里只存加盐哈希，明文保存在浏览器本地；之后 `/api/*` 都需要它。已经设置过的（看板或 `config.yaml` 的 `web.token`）不能重复设置。
 2. **导入 `config.yaml`**：可以直接用镜像里现有的那份，也可以粘贴内容或从本地选文件。内容会先校验，通过后写回 `config.yaml` 并立即生效，这时初始化才算完成。
 
-`config.yaml` 里已经写了 `web.token` 的既有部署（包括用 `WEB_TOKEN` 环境变量注入）视为已初始化，不会进入向导。
+`config.yaml` 里已经写了 `web.token` 的既有部署（手工改配置）视为已初始化，不会进入向导。
 
 | 路径（Compose） | 说明 |
 | --- | --- |
 | `docker-compose.yml` | 默认只有端口映射和状态卷；可选的配置挂载写在注释里，要用时取消注释 |
-| 具名卷 `vpsmonitor-data` | 状态库，挂在 `/data` |
-| `.env` | 可选。密钥通过 `${变量名}` 被配置引用 |
+| 具名卷 `vpsmonitor-data` | 状态库，挂在 `/data`；看板里设置的令牌和 Telegram 也存在这里 |
 
 ### 拿到 Telegram token 和 chat_id
 
@@ -80,7 +80,7 @@ docker compose up -d      # 自动拉取上面的镜像；想从源码构建就�
 3. 把这两项填进看板工具栏的「通知设置」，点「发送测试」验证。设置存在状态库里，重启不丢，也不会改你的 `config.yaml`；两项都留空表示在看板里关闭 Telegram（即使配置里还有旧值）。
 4. 国内机器访问不了 Telegram 时，在同一面板的「HTTP 代理」里填 `http://host:port`。
 
-也可以继续用环境变量 / `config.yaml` 的 `notifications.telegram`，命令行验证链路：
+看板里设置的 Telegram 存在状态库，优先于 `config.yaml` 的 `notifications.telegram`（想写死在配置里也行，但不要在文件里放密钥）。命令行验证链路：
 
 ```bash
 docker compose exec vpsmonitor node dist/cli.js notify test
@@ -150,11 +150,11 @@ npm start            # = node dist/cli.js run
 | `notify.renotify_after` | `30m` | 持续有货时的重复提醒间隔，`0` 关闭 |
 | `notify.on_sold_out` | `false` | 售罄是否通知 |
 | `notify.on_error` / `error_after` | `true` / `3` | 连续失败几次告警 |
-| `notifications.telegram` | 未配置 | `bot_token` `chat_id` `proxy`；两个都留空即不启用。也可以在看板「通知设置」里填，那边的设置优先 |
+| `notifications.telegram` | 未配置 | `bot_token` `chat_id` `proxy`；一般不写在这里，去工具栏「通知设置」里填（存状态库，优先于本文件）。两个都留空即不启用 |
 | `notifications.webhook[]` | 无 | 通用 JSON POST，见下 |
 | `web.*` | `0.0.0.0:8080` | 看板；`token` 留空则在首次打开时由向导设置。改端口或 `token` 需重启（向导设置的令牌即时生效） |
 
-时间可以写 `30s` / `5m` / `1h` / `500ms`，纯数字按秒计。字符串里的 `${VAR}` 会从环境变量读取，`${VAR:-默认值}` 在变量未设置或为空时用默认值。**正则请用单引号**（`'(\d+)\s*可用'`），双引号里的反斜杠需要转义。
+时间可以写 `30s` / `5m` / `1h` / `500ms`，纯数字按秒计。字符串里的 `${VAR}` 会从容器的环境变量读取，`${VAR:-默认值}` 在变量未设置或为空时用默认值（密钥不要靠它注入，放看板里设置）。**正则请用单引号**（`'(\d+)\s*可用'`），双引号里的反斜杠需要转义。
 
 ### 取值规则（`type: html`）
 
@@ -279,7 +279,7 @@ notifications:
 | `notify test` | 发送测试通知 |
 | `validate` | 校验配置并打印摘要 |
 
-通用选项 `--config <路径>`，默认读 `config/config.yaml`（或环境变量 `VPSMONITOR_CONFIG`）。存在 `.env` 时会自动加载。
+通用选项 `--config <路径>`，默认读 `config/config.yaml`（或环境变量 `VPSMONITOR_CONFIG`）。
 
 ## 常见问题
 

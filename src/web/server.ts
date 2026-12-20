@@ -89,9 +89,9 @@ export class WebServer {
     await this.app.listen({ host, port });
     const shown = host === '0.0.0.0' || host === '::' ? 'localhost' : host;
     const guarded = this.needsAuth();
-    log.info(`看板已启动: http://${shown}:${port}${guarded ? '（访问需携带 WEB_TOKEN）' : ''}`);
+    log.info(`看板已启动: http://${shown}:${port}${guarded ? '（访问需要令牌）' : ''}`);
     if (!guarded && host !== '127.0.0.1' && host !== 'localhost') {
-      log.warn('还没设置访问令牌，看板接口没有鉴权；打开看板按提示设置，或配置 WEB_TOKEN');
+      log.warn('还没设置访问令牌，看板接口没有鉴权；打开看板按提示设置');
     }
   }
 

@@ -9,20 +9,18 @@ services:
     container_name: vpsmonitor
     restart: unless-stopped
     ports:
-      # 宿主机端口:容器端口。改宿主机端口：在 .env 里写 VPSMONITOR_PORT=9080，或 VPSMONITOR_PORT=9080 docker compose up -d
+      # 宿主机端口:容器端口。改宿主机端口：VPSMONITOR_PORT=9080 docker compose up -d，或直接改这一行
       # 容器内的端口跟着 config.yaml 的 web.port 走；改了它，这里右边的 8080 要一起改，
       # 并设置环境变量 HEALTHCHECK_URL=http://127.0.0.1:<新端口>/healthz
       - "${VPSMONITOR_PORT:-8080}:8080"
-    # 可选：Telegram token 等密钥放在 .env（cp .env.example .env 后填写）。没有这个文件也能按默认值启动
-    env_file:
-      - path: .env
-        required: false
     environment:
-      # 时区默认 Asia/Shanghai；要改就在 .env 里写 TZ=...，或命令行传入：TZ=America/New_York docker compose up -d
+      # 时区默认 Asia/Shanghai；要改就改这一行，或命令行传入：TZ=America/New_York docker compose up -d
       TZ: ${TZ:-Asia/Shanghai}
       # 状态库放具名卷 vpsmonitor-data。镜像以非 root 运行：具名卷会自动带上正确的属主，
       # 改成绑定宿主机目录的话要先 chown 1000:1000
       VPSMONITOR_STATE_DIR: /data
+      # Telegram token、看板访问令牌都不用写在这里：第一次打开看板时按向导设置访问令牌，
+      # 再在工具栏「通知设置」里填 Telegram。两者都存在状态库（具名卷）里，重启不丢
     volumes:
       - vpsmonitor-data:/data
       # 可选：用自己的配置时取消下面这行注释，把含 config.yaml 的目录映射进去，保存后自动热重载。

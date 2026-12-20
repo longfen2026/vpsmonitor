@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as cheerio from 'cheerio';
@@ -314,14 +313,6 @@ export async function main(argv: string[]): Promise<number> {
   if (args.command === 'help' || args.command === '--help' || args.command === '-h') {
     process.stdout.write(HELP);
     return 0;
-  }
-  const envFile = process.env.ENV_FILE ?? '.env';
-  if (fs.existsSync(envFile)) {
-    try {
-      process.loadEnvFile(envFile);
-    } catch (err) {
-      log.warn(`读取 ${envFile} 失败: ${errorMessage(err)}`);
-    }
   }
   const configPath = pick(args.options, 'config') ?? process.env.VPSMONITOR_CONFIG ?? 'config/config.yaml';
   try {
