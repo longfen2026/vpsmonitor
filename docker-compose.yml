@@ -26,8 +26,9 @@ services:
     volumes:
       - vpsmonitor-data:/data
       # 可选：用自己的配置时取消下面这行注释，把含 config.yaml 的目录映射进去，保存后自动热重载。
-      # 不映射时用的是镜像内置的默认配置
-      # - ./config:/app/config:ro
+      # 不映射时用的是镜像内置的默认配置（看板里也能直接改）。
+      # 不要加 :ro——只读挂载后看板的配置向导 / 编辑器无法保存
+      # - ./config:/app/config
     stop_grace_period: 20s
 
 volumes:

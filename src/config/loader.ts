@@ -33,6 +33,23 @@ export function expandEnv<T>(value: T, env: NodeJS.ProcessEnv = process.env): T 
   return expanded as T;
 }
 
+/** 写文件失败（只读挂载、权限不足等），与配置内容不合法区分开。 */
+export class ConfigWriteError extends ConfigError {}
+
+/** 校验一段配置文本，返回补全默认值后的配置。 */
+export function parseConfigText(text: string, filePath: string, env: NodeJS.ProcessEnv = process.env): Config {
+  let raw: unknown;
+  try {
+    // merge: 开启 YAML 的 <<: *anchor 合并键，配置里用它避免重复
+    // maxAliasCount: 库默认只允许 100 个别名展开（防 billion-laughs）。每个数据源套一两层锚点就要用掉 2~3 个，
+    // 数据源一多就会误报，这里放宽到足够几百个数据源；真正的指数展开仍会超限被拦
+    raw = YAML.parse(text, { merge: true, maxAliasCount: 5000 });
+  } catch (err) {
+    throw new ConfigError(`${filePath} 不是合法的 YAML: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return parseConfig(expandEnv(raw, env), env);
+}
+
 export function loadConfigFile(filePath: string, env: NodeJS.ProcessEnv = process.env): Config {
   if (!fs.existsSync(filePath)) {
     throw new ConfigError(
@@ -40,16 +57,18 @@ export function loadConfigFile(filePath: string, env: NodeJS.ProcessEnv = proces
         'Docker 里把含 config.yaml 的目录映射到容器的 /app/config，不映射则使用镜像内置的默认配置',
     );
   }
-  let raw: unknown;
-  try {
-    // merge: 开启 YAML 的 <<: *anchor 合并键，配置里用它避免重复
-    // maxAliasCount: 库默认只允许 100 个别名展开（防 billion-laughs）。每个数据源套一两层锚点就要用掉 2~3 个，
-    // 数据源一多就会误报，这里放宽到足够几百个数据源；真正的指数展开仍会超限被拦
-    raw = YAML.parse(fs.readFileSync(filePath, 'utf8'), { merge: true, maxAliasCount: 5000 });
-  } catch (err) {
-    throw new ConfigError(`${filePath} 不是合法的 YAML: ${err instanceof Error ? err.message : String(err)}`);
+  return parseConfigText(fs.readFileSync(filePath, 'utf8'), filePath, env);
+}
+
+function describeWriteError(err: unknown): string {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+    return (
+      `配置文件不可写（${code}）：Docker 里不要把 config 目录以只读方式挂载，` +
+      '并确认容器内运行用户对该文件有写权限'
+    );
   }
-  return parseConfig(expandEnv(raw, env), env);
+  return err instanceof Error ? err.message : String(err);
 }
 
 /** 读取配置并监听文件变化；热重载失败时沿用上一份有效配置。 */
@@ -68,9 +87,39 @@ export class ConfigLoader {
     return this.config;
   }
 
+  /** 读回磁盘上的原文，供看板的配置编辑器展示。 */
+  readConfigText(): string {
+    return fs.readFileSync(this.filePath, 'utf8');
+  }
+
   /** 重新读取；失败时抛出 ConfigError，当前配置保持不变。 */
   reload(): Config {
     const next = loadConfigFile(this.filePath, this.env);
+    this.config = next;
+    return next;
+  }
+
+  /**
+   * 校验并原子写入配置文本，成功后当前配置同步更新。
+   * 内容不合法抛 ConfigError，写入失败抛 ConfigWriteError。
+   */
+  saveConfigText(text: string): Config {
+    const next = parseConfigText(text, this.filePath, this.env);
+    const dir = path.dirname(this.filePath);
+    const tmp = path.join(dir, `.${path.basename(this.filePath)}.${process.pid}.${Date.now()}.tmp`);
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      // 先写临时文件再 rename：写入中途出错不会留下半个配置文件
+      fs.writeFileSync(tmp, text, 'utf8');
+      fs.renameSync(tmp, this.filePath);
+    } catch (err) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // 清理失败无所谓，主错误更重要
+      }
+      throw new ConfigWriteError(`保存 ${this.filePath} 失败：${describeWriteError(err)}`);
+    }
     this.config = next;
     return next;
   }

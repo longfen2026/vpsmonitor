@@ -31,8 +31,9 @@ COPY --from=deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist
 COPY --from=build --chown=node:node /app/scripts/healthcheck.mjs ./scripts/healthcheck.mjs
 # 内置仓库里的默认配置。它只含 ${变量名} 占位，不含密钥（密钥放 .env 或环境变量，不要写进 config.yaml）。
-# 要用自己的配置时，把宿主机上含 config.yaml 的目录映射到 /app/config，映射后会盖掉这份内置配置
-COPY config/config.yaml ./config/config.yaml
+# 要用自己的配置时，把宿主机上含 config.yaml 的目录映射到 /app/config，映射后会盖掉这份内置配置。
+# 属主设为 node：看板的配置编辑器要能改写这份文件（首次运行向导导入配置也写它）
+COPY --chown=node:node config/config.yaml ./config/config.yaml
 # 以非 root 运行；/data 必须归 node 用户所有，所以状态库用具名卷挂载它
 RUN mkdir -p /data && chown node:node /data
 USER node

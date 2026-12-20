@@ -3,6 +3,7 @@
 VPS 库存监控：按设定间隔轮询商品页，**选中的套餐库存 > 0 立即推送 Telegram**，自带轻量看板，以 Docker 容器运行。
 
 - 配置驱动：站点、选择器、间隔都写在一份 YAML 里，保存后自动热重载
+- 首次运行向导：第一次打开看板时设置访问令牌，再导入 `config.yaml`，设置持久化保存
 - 在看板上挑套餐：按厂商分区列出两家商店的全部商品，勾选哪些要盯；**默认都不监控**
 - 状态入库（SQLite）：勾选和监控状态在容器重启后保留，不会重复通知，持续有货按间隔再提醒
 - 异常可见：页面改版、被拦截、解析不到商品都会在看板和日志里报「异常」，不会误报成有货
@@ -18,7 +19,10 @@ VPS 库存监控：按设定间隔轮询商品页，**选中的套餐库存 > 0 
 docker run -d --name vpsmonitor -p 8080:8080 -v vpsmonitor-data:/data ghcr.io/longfen2026/vpsmonitor:latest
 ```
 
-打开 `http://<服务器IP>:8080` 看看板：按厂商分区 → 分组 → 套餐，勾选套餐左侧的方框（或点分组、厂商右侧的「全部监控」），选中的套餐有货时才会推送通知。
+打开 `http://<服务器IP>:8080`：第一次打开会进入初始化向导——先设置访问令牌（持久化在状态库里），再导入 `config.yaml`（可在页面里粘贴、选本地文件，或直接用镜像里现有的一份），完成后进入看板。看板按厂商分区 → 分组 → 套餐排列，勾选套餐左侧的方框（或点分组、厂商右侧的「全部监控」），选中的套餐有货时才会推送通知。
+
+- 工具栏的「通知设置」可以填写 Telegram 账号、发测试通知，保存后立即生效，不用改文件
+- 工具栏的「配置」可以直接编辑 `config.yaml`，校验通过后保存并立即刷新运行时配置
 
 用 Docker Compose（克隆本仓库后）：
 
@@ -37,8 +41,8 @@ docker compose up -d      # 自动拉取上面的镜像；想从源码构建就�
 | 状态库 | `/data`，勾选、监控状态、事件都在这里 | 挂一个卷到 `/data`。不挂也能跑，但状态存在匿名卷里，容器删除后就没了 |
 | 时区 | `Asia/Shanghai` | `-e TZ=America/New_York`；Compose 里在 `.env` 写 `TZ=...`，或 `TZ=America/New_York docker compose up -d` |
 | 看板端口 | 容器内 `8080` | 只改宿主机端口：`-p 9080:8080`，Compose 里设 `VPSMONITOR_PORT=9080`。改容器内端口要改配置的 `web.port` |
-| 通知渠道 | 未配置，只记录到看板和事件流 | 环境变量 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`、`TELEGRAM_PROXY`，或 `--env-file .env` |
-| 看板令牌 | 不需要令牌 | `-e WEB_TOKEN=...`。**端口暴露到公网时务必设置** |
+| 通知渠道 | 未配置，只记录到看板和事件流 | 看板「通知设置」里填写（推荐），或环境变量 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`、`TELEGRAM_PROXY`，或 `--env-file .env` |
+| 看板令牌 | 首次打开看板时设置 | 首次打开的向导会要求设置；也可以 `-e WEB_TOKEN=...`（写进配置的 `web.token`，需要重启） |
 
 ### 使用自己的配置文件
 
@@ -46,13 +50,22 @@ docker compose up -d      # 自动拉取上面的镜像；想从源码构建就�
 
 ```bash
 # 推荐：映射整个目录（宿主机目录里要有 config.yaml），编辑器怎么保存都能热重载
--v ./config:/app/config:ro
+-v ./config:/app/config
 
 # 或者只映射一个文件
--v ./my-config.yaml:/app/config/config.yaml:ro
+-v ./my-config.yaml:/app/config/config.yaml
 ```
 
-只映射单个文件时，原地写入能触发热重载；用“写临时文件再改名”的编辑器保存后，容器里看到的仍是旧文件，需要重启容器。也可以用环境变量 `VPSMONITOR_CONFIG` 把配置指到别的路径。不要把一个空目录映射到 `/app/config`，那会把内置配置盖掉。
+容器以 uid 1000（`node`）运行，映射目录里的 `config.yaml` 需要对该 uid 可写，否则看板里保存配置会提示「配置文件不可写」。不要加 `:ro`，只读挂载后向导和配置编辑器无法导入或保存。也可以用环境变量 `VPSMONITOR_CONFIG` 把配置指到别的路径。不要把一个空目录映射到 `/app/config`，那会把内置配置盖掉。
+
+### 首次运行向导
+
+第一次打开看板（状态库里还没有初始化记录，且配置的 `web.token` 为空）会依次要求：
+
+1. **设置访问令牌**：至少 4 位、不含空白字符。状态库里只存加盐哈希，明文保存在浏览器本地；之后 `/api/*` 都需要它。已经设置过的（看板或 `config.yaml` 的 `web.token`）不能重复设置。
+2. **导入 `config.yaml`**：可以直接用镜像里现有的那份，也可以粘贴内容或从本地选文件。内容会先校验，通过后写回 `config.yaml` 并立即生效，这时初始化才算完成。
+
+`config.yaml` 里已经写了 `web.token` 的既有部署（包括用 `WEB_TOKEN` 环境变量注入）视为已初始化，不会进入向导。
 
 | 路径（Compose） | 说明 |
 | --- | --- |
@@ -64,13 +77,14 @@ docker compose up -d      # 自动拉取上面的镜像；想从源码构建就�
 
 1. 在 Telegram 找 **@BotFather**，发送 `/newbot`，得到 `bot_token`。
 2. `chat_id`：私聊机器人 **@userinfobot** 直接查看；发到群组则先把机器人拉进群，打开 `https://api.telegram.org/bot<token>/getUpdates`，取里面的 `chat.id`（负数）。
-3. 验证链路（用 `docker run` 启动的话把 `docker compose exec` 换成 `docker exec`）：
+3. 把这两项填进看板工具栏的「通知设置」，点「发送测试」验证。设置存在状态库里，重启不丢，也不会改你的 `config.yaml`；两项都留空表示在看板里关闭 Telegram（即使配置里还有旧值）。
+4. 国内机器访问不了 Telegram 时，在同一面板的「HTTP 代理」里填 `http://host:port`。
 
-   ```bash
-   docker compose exec vpsmonitor node dist/cli.js notify test
-   ```
+也可以继续用环境变量 / `config.yaml` 的 `notifications.telegram`，命令行验证链路：
 
-4. 国内机器访问不了 Telegram 时设置 `TELEGRAM_PROXY=http://host:port`。
+```bash
+docker compose exec vpsmonitor node dist/cli.js notify test
+```
 
 ### 确认能抓到库存
 
@@ -136,9 +150,9 @@ npm start            # = node dist/cli.js run
 | `notify.renotify_after` | `30m` | 持续有货时的重复提醒间隔，`0` 关闭 |
 | `notify.on_sold_out` | `false` | 售罄是否通知 |
 | `notify.on_error` / `error_after` | `true` / `3` | 连续失败几次告警 |
-| `notifications.telegram` | 未配置 | `bot_token` `chat_id` `proxy`；两个都留空即不启用 |
+| `notifications.telegram` | 未配置 | `bot_token` `chat_id` `proxy`；两个都留空即不启用。也可以在看板「通知设置」里填，那边的设置优先 |
 | `notifications.webhook[]` | 无 | 通用 JSON POST，见下 |
-| `web.*` | `0.0.0.0:8080` | 看板；`token` 留空则不鉴权。改端口或令牌需重启 |
+| `web.*` | `0.0.0.0:8080` | 看板；`token` 留空则在首次打开时由向导设置。改端口或 `token` 需重启（向导设置的令牌即时生效） |
 
 时间可以写 `30s` / `5m` / `1h` / `500ms`，纯数字按秒计。字符串里的 `${VAR}` 会从环境变量读取，`${VAR:-默认值}` 在变量未设置或为空时用默认值。**正则请用单引号**（`'(\d+)\s*可用'`），双引号里的反斜杠需要转义。
 
@@ -235,17 +249,25 @@ notifications:
 - **折叠**：有监控项、有现货或出错的分组默认展开，其余折叠成一行（显示套餐数和监控数），点一下展开。
 - **筛选与搜索**：`监控中` / `有货` / `异常` 三个页签，搜索框匹配套餐、分组和厂商。
 - 分组上的「立即检查」可以跳过等待马上查一次。
+- 工具栏「通知设置」：修改 Telegram 账号 / 代理 / API 地址、查看 config 里的 webhook，可发送测试（按表单里当前内容试发，不落库）；保存后立即重建通知渠道。
+- 工具栏「配置」：直接编辑 `config.yaml`，保存前先校验，通过后原子写回并立即刷新运行时配置；写入失败（只读挂载、权限不足）会给出可读原因。
 
-设置了 `WEB_TOKEN` 后，`/api/*` 需要用以下任一方式携带：`Authorization: Bearer <token>`、`?token=`、Cookie `vpsmonitor_token`。直接访问 `http://host:8080/?token=<token>` 一次，之后浏览器会记住。
+首次在向导里设置的令牌存在状态库（加盐哈希），`/api/*` 需要以下任一方式携带：`Authorization: Bearer <token>`、`?token=`、Cookie `vpsmonitor_token`。浏览器在设置令牌后会自己记住，也可访问 `http://host:8080/?token=<token>` 一次。
 
 | 接口 | 说明 |
 | --- | --- |
 | `GET /healthz` | 健康检查，不需要令牌 |
+| `GET /api/setup/status` | 初始化进度：`{ tokenSource, authRequired, initialized }`，不需要令牌 |
+| `POST /api/setup/token` | 首次设置访问令牌：`{ "token": "..." }`，返回 `{ token, status }`；已设置过返回 400，不支持时返回 409 |
+| `GET /api/config` | 读取 `config.yaml`：`{ path, text }` |
+| `PUT /api/config` | 校验并保存配置：`{ "text": "..." }`，成功返回 `{ ok, path, status }`；校验失败 400，写入失败 500 |
+| `GET /api/settings/notifications` | 当前通知设置：`{ telegram, source, webhooks }` |
+| `PUT /api/settings/notifications` | 保存 Telegram 设置（`bot_token` / `chat_id` / `proxy` / `api_root`），立即生效 |
 | `GET /api/status` | 全量状态快照：数据源（含 `vendor`、各状态计数）、套餐（含 `monitored`）、汇总 |
 | `GET /api/events?since=<id>` | SSE：先补发 `id` 之后的事件，再实时推送 |
 | `POST /api/items/monitor` | 选中 / 取消监控：`{ "keys": ["数据源id::套餐id"], "monitored": true }`，返回 `{ "updated": n }` |
 | `POST /api/sources/:id/check` | 立即检查，检查中返回 409 |
-| `POST /api/notify/test` | 发送测试通知 |
+| `POST /api/notify/test` | 发送测试通知；请求体可带 Telegram 草稿字段按草稿试发 |
 
 ## CLI
 
@@ -261,7 +283,9 @@ notifications:
 
 ## 常见问题
 
-**收不到通知**　先确认两件事：看板顶部「监控中」不为 0（默认什么都不监控，要先勾选），再跑 `notify test`。`Telegram 401: Unauthorized` 是 token 错；`chat not found` 是 chat_id 错或机器人不在群里；连不上就配 `TELEGRAM_PROXY`。通知失败会记在事件流里（「通知未送达」），下一轮自动补发。
+**收不到通知**　先确认两件事：看板顶部「监控中」不为 0（默认什么都不监控，要先勾选），再在「通知设置」里点「发送测试」（或跑 `notify test`）。`Telegram 401: Unauthorized` 是 token 错；`chat not found` 是 chat_id 错或机器人不在群里；连不上就填 HTTP 代理。通知失败会记在事件流里（「通知未送达」），下一轮自动补发。看板里设置过的 Telegram 会覆盖 `config.yaml` 里的旧值；两项都留空则是在看板里关闭它。
+
+**忘了访问令牌**　令牌只存加盐哈希，找不回来。如果配置里没写 `web.token`，可以停掉容器，删除状态库 `vpsmonitor.db` 里的 `app_meta` 表中 `key='web_token_hash'` 的那一行（或用 sqlite 执行 `DELETE FROM app_meta WHERE key='web_token_hash'`），重启后重新进入向导设置；也可以用 `sqlite3` 直接改。初始化标记 `key='initialized'` 同理。
 
 **勾选时有货的套餐没收到通知**　这是有意的：你刚在看板上看到它有货。它缺货之后再补货时才会提醒。
 
@@ -271,7 +295,9 @@ notifications:
 
 **不开看板时怎么指定监控哪些套餐**　`web.enabled: false` 就没有地方勾选，给数据源加 `watch` 正则数组，匹配的套餐第一次出现时自动设为监控；也可以直接调 `POST /api/items/monitor`。
 
-**改了 `web.port` 或 `web.token`**　需要重启容器；映射端口和健康检查地址要一起改，见 `docker-compose.yml` 里的注释。
+**改了 `web.port` 或 `web.token`**　需要重启容器；映射端口和健康检查地址要一起改，见 `docker-compose.yml` 里的注释。看板里通过向导设置的令牌即时生效，不需要重启。
+
+**看板里保存配置失败**　提示「配置文件不可写」：容器以 uid 1000 运行，映射的 `config.yaml` 要对它可写，且不要以 `:ro` 只读挂载。提示「配置校验失败」：按报错修改 YAML 内容。
 
 **想用宿主机目录存状态**　镜像以非 root（uid 1000）运行，绑定目录要先 `chown 1000:1000`，否则用默认的具名卷即可。
 
@@ -288,11 +314,11 @@ notifications:
 ```
 src/
   cli.ts  app.ts  log.ts
-  config/        schema.ts（Zod 校验 + 默认值）  loader.ts（YAML、${ENV}、热重载）
+  config/        schema.ts（Zod 校验 + 默认值）  loader.ts（YAML、${ENV}、热重载、写回）
   core/          http.ts  store.ts（node:sqlite）  engine.ts（状态机）  scheduler.ts
   core/checkers/ html.ts  json.ts
-  notify/        telegram.ts  webhook.ts  service.ts（重试、限速）
-  web/           server.ts（Fastify、SSE、鉴权）
+  notify/        telegram.ts  webhook.ts  service.ts（重试、限速）  settings.ts（看板通知设置）
+  web/           server.ts（Fastify、SSE、鉴权）  auth.ts（令牌哈希）
 ui/              看板页面（原生 TS + CSS，esbuild 打包到 dist/ui）
 tests/           node:test；fixtures/ 是两家站点的真实页面样本
 scripts/         build-ui.mjs  capture-fixtures.mjs  healthcheck.mjs  smoke-test.sh（CI 里跑镜像冒烟测试）
@@ -300,7 +326,7 @@ scripts/         build-ui.mjs  capture-fixtures.mjs  healthcheck.mjs  smoke-test
 
 ```bash
 npm run typecheck      # 服务端 + 测试 + 前端
-npm test               # 53 个用例，不访问网络
+npm test               # 61 个用例，不访问网络
 npm run dev            # 直接跑 TypeScript 源码
 node dist/cli.js check # 实跑所有数据源
 node scripts/capture-fixtures.mjs   # 站点改版后重新抓取测试样本

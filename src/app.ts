@@ -1,13 +1,22 @@
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { ConfigLoader } from './config/loader.ts';
-import { vendorOf, type Config, type Source } from './config/schema.ts';
+import { ConfigError, vendorOf, type Config, type Source } from './config/schema.ts';
 import { runCheck } from './core/checkers/index.ts';
 import { Engine } from './core/engine.ts';
 import { Scheduler } from './core/scheduler.ts';
 import { Store } from './core/store.ts';
 import type { EventRecord, ItemState, SourceState } from './core/types.ts';
 import { log } from './log.ts';
-import { buildNotifiers, NotificationService, type SendOutcome } from './notify/index.ts';
+import { NotificationService, type SendOutcome } from './notify/index.ts';
+import {
+  buildNotifiersFor,
+  parseTelegramDraft,
+  telegramFromMeta,
+  telegramToMeta,
+  type TelegramSettings,
+} from './notify/settings.ts';
+import { hashToken, sameSecret, verifyTokenHash, type WebAuth } from './web/auth.ts';
 import { WebServer } from './web/server.ts';
 
 export interface AppOptions {
@@ -53,6 +62,26 @@ export interface StatusSnapshot {
   items: ItemRow[];
 }
 
+export interface NotificationSettingsView {
+  telegram: TelegramSettings | null;
+  /** console：已在看板里设置（覆盖 config.yaml）；config：沿用 config.yaml；none：两边都没配 */
+  source: 'console' | 'config' | 'none';
+  webhooks: Array<{ name: string; url: string }>;
+}
+
+export interface SetupStatus {
+  /** 令牌来源：console=看板里设置并持久化；config=config.yaml 的 web.token；null=还没有令牌 */
+  tokenSource: 'console' | 'config' | null;
+  /** 当前 /api/* 是否需要令牌 */
+  authRequired: boolean;
+  /** 已在看板导入过配置，初始化完成 */
+  initialized: boolean;
+}
+
+const META_TOKEN_HASH = 'web_token_hash';
+const META_TELEGRAM = 'telegram';
+const META_INITIALIZED = 'initialized';
+
 type Listener<T> = (payload: T) => void;
 
 /** 把配置、存储、调度、引擎、通知和看板装配到一起。 */
@@ -66,11 +95,24 @@ export class App {
   private unwatch: (() => void) | undefined;
   private web: WebServer | undefined;
   private stopped = false;
+  private started = false;
   private readonly eventListeners = new Set<Listener<EventRecord>>();
   private readonly statusListeners = new Set<Listener<void>>();
   private readonly engine: Engine;
   private readonly scheduler: Scheduler;
   private readonly now: () => number;
+
+  /** 看板每次请求现查：首次在控制台设置的令牌不用重启就能生效。 */
+  readonly webAuth: WebAuth = {
+    required: () => this.tokenHash() !== null || this.applied.web.token !== '',
+    verify: (provided) => {
+      const hash = this.tokenHash();
+      if (hash !== null) return provided !== undefined && verifyTokenHash(provided, hash);
+      const configToken = this.applied.web.token;
+      if (configToken !== '') return provided !== undefined && sameSecret(provided, configToken);
+      return true;
+    },
+  };
 
   constructor(options: AppOptions) {
     this.options = options;
@@ -78,7 +120,11 @@ export class App {
     this.loader = new ConfigLoader(options.configPath, options.env);
     this.applied = this.loader.current;
     this.store = new Store(path.join(this.applied.global.state_dir, 'vpsmonitor.db'));
-    this.notifications = new NotificationService(buildNotifiers(this.applied));
+    // 已经在 config.yaml 里写了 web.token 的既有部署不用再走一遍导入向导
+    if (this.store.getMeta(META_INITIALIZED) === null && this.applied.web.token !== '') {
+      this.store.setMeta(META_INITIALIZED, '1');
+    }
+    this.notifications = this.rebuildNotifications();
     this.engine = new Engine({
       store: this.store,
       getConfig: () => this.applied,
@@ -136,6 +182,7 @@ export class App {
       interval: `${config.global.interval}ms`,
       notifiers: this.notifications.names,
     });
+    this.started = true;
     this.scheduler.start();
     if (config.web.enabled) {
       this.web = new WebServer({
@@ -146,7 +193,15 @@ export class App {
         trigger: (sourceId) => this.scheduler.trigger(sourceId),
         hasSource: (sourceId) => this.applied.sources.some((source) => source.id === sourceId),
         setMonitored: (keys, monitored) => this.setMonitored(keys, monitored),
-        testNotify: () => this.testNotify(),
+        testNotify: (draft) => this.testNotify(draft),
+        auth: this.webAuth,
+        setupStatus: () => this.setupStatus(),
+        setWebToken: (token) => this.setWebToken(token),
+        configText: () => this.loader.readConfigText(),
+        saveConfigText: (text) => this.saveConfigText(text),
+        notificationSettings: () => this.notificationSettings(),
+        saveNotificationSettings: (draft) => this.saveNotificationSettings(draft),
+        configPath: this.options.configPath,
         host: config.web.host,
         port: config.web.port,
         token: config.web.token,
@@ -227,18 +282,97 @@ export class App {
     return () => this.statusListeners.delete(listener);
   }
 
-  async testNotify(): Promise<SendOutcome> {
-    return this.notifications.broadcast({
+  async testNotify(draft?: unknown): Promise<SendOutcome> {
+    let notifier = this.notifications;
+    if (draft !== undefined) {
+      // 通知设置页的“发送测试”：先按表单里尚未保存的内容试发一次
+      const telegram = parseTelegramDraft(draft);
+      notifier = new NotificationService(buildNotifiersFor(this.applied, telegram), { retries: 0 });
+    }
+    return notifier.broadcast({
       title: 'vpsmonitor 测试通知',
       lines: ['收到这条消息，说明通知渠道配置正确。'],
     });
   }
 
-  private onConfigChange(next: Config): void {
+  /** 首次打开看板时的初始化进度。 */
+  setupStatus(): SetupStatus {
+    const tokenSource = this.tokenHash() !== null ? 'console' : this.applied.web.token !== '' ? 'config' : null;
+    return {
+      tokenSource,
+      authRequired: tokenSource !== null,
+      initialized: this.store.getMeta(META_INITIALIZED) === '1',
+    };
+  }
+
+  /**
+   * 在控制台设置访问令牌：校验后只存加盐哈希，明文交给前端记住。
+   * 已经设置过（看板或 config.yaml）时不再允许覆盖。
+   */
+  setWebToken(token: string): void {
+    if (this.tokenHash() !== null || this.applied.web.token !== '') {
+      throw new ConfigError('访问令牌已经设置过了');
+    }
+    if (token.length < 4 || /\s/.test(token)) {
+      throw new ConfigError('访问令牌至少 4 位，且不能包含空白字符');
+    }
+    this.store.setMeta(META_TOKEN_HASH, hashToken(token));
+  }
+
+  /** 导入配置：校验并原子写入 config.yaml，随后立即应用（不等文件监听），完成初始化。 */
+  saveConfigText(text: string): Config {
+    const next = this.loader.saveConfigText(text);
+    this.store.setMeta(META_INITIALIZED, '1');
+    this.applyConfig(next);
+    return next;
+  }
+
+  notificationSettings(): NotificationSettingsView {
+    const overridden = telegramFromMeta(this.store.getMeta(META_TELEGRAM));
+    const telegram = overridden !== undefined ? overridden : (this.applied.notifications.telegram ?? null);
+    return {
+      telegram,
+      source: overridden !== undefined ? 'console' : telegram ? 'config' : 'none',
+      webhooks: this.applied.notifications.webhook.map((hook, index) => ({
+        name: hook.name ?? `webhook${index === 0 ? '' : ` #${index + 1}`}`,
+        url: hook.url,
+      })),
+    };
+  }
+
+  /**
+   * 保存 Telegram 设置到状态库（不改 config.yaml），立即重建通知渠道。
+   * 两个字段都留空表示在看板里关闭 Telegram，即使 config.yaml 里还留着旧设置。
+   */
+  saveNotificationSettings(draft: unknown): NotificationSettingsView {
+    const telegram = parseTelegramDraft(draft);
+    this.store.setMeta(META_TELEGRAM, telegramToMeta(telegram));
+    this.notifications = this.rebuildNotifications();
+    if (!this.notifications.configured) {
+      log.warn('未配置任何通知渠道：检测到有货只会记录到看板和事件流');
+    }
+    this.notifyStatus();
+    return this.notificationSettings();
+  }
+
+  private tokenHash(): string | null {
+    return this.store.getMeta(META_TOKEN_HASH);
+  }
+
+  private activeTelegram(): TelegramSettings | null {
+    const overridden = telegramFromMeta(this.store.getMeta(META_TELEGRAM));
+    return overridden !== undefined ? overridden : (this.applied.notifications.telegram ?? null);
+  }
+
+  private rebuildNotifications(): NotificationService {
+    return new NotificationService(buildNotifiersFor(this.applied, this.activeTelegram()));
+  }
+
+  private applyConfig(next: Config): void {
     const previous = this.applied;
     this.applied = next;
-    this.notifications = new NotificationService(buildNotifiers(next));
-    this.scheduler.sync();
+    this.notifications = this.rebuildNotifications();
+    if (this.started) this.scheduler.sync();
     this.configError = null;
     log.info(`配置已热重载：${next.sources.length} 个数据源`, { notifiers: this.notifications.names });
     if (
@@ -251,6 +385,10 @@ export class App {
     }
     if (!this.notifications.configured) log.warn('未配置任何通知渠道：检测到有货只会记录到看板和事件流');
     this.notifyStatus();
+  }
+
+  private onConfigChange(next: Config): void {
+    this.applyConfig(next);
   }
 
   private publish(event: EventRecord): void {

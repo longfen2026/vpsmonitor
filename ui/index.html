@@ -48,7 +48,11 @@
         <button type="button" role="tab" data-filter="error" aria-selected="false">异常</button>
       </div>
       <input type="search" id="search" placeholder="搜索套餐、分组或厂商" autocomplete="off" spellcheck="false" />
-      <button type="button" class="ghost" id="testNotify">发送测试通知</button>
+      <div class="toolbar-actions">
+        <button type="button" class="ghost" id="openNotify">通知设置</button>
+        <button type="button" class="ghost" id="openConfig">配置</button>
+        <button type="button" class="ghost" id="testNotify">发送测试通知</button>
+      </div>
     </div>
 
     <div class="hint" id="hint" hidden>
@@ -71,12 +75,101 @@
       <form class="gate-card" id="gateForm">
         <p class="kicker">TOKEN REQUIRED</p>
         <h2>需要访问令牌</h2>
-        <p>这个看板设置了 <code>WEB_TOKEN</code>，请输入令牌后查看。</p>
+        <p>这个看板设置了访问令牌，请输入后查看。令牌在首次打开看板时设置，或在 <code>config.yaml</code> 的 <code>web.token</code> 里指定。</p>
         <div class="gate-row">
-          <input type="password" id="gateInput" placeholder="访问令牌" autocomplete="off" required />
+          <input type="password" id="gateInput" placeholder="访问令牌" autocomplete="current-password" required />
           <button type="submit">进入</button>
         </div>
       </form>
+    </div>
+
+    <div class="panel" id="setup" hidden>
+      <form class="panel-card panel-card-wide" id="setupForm" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
+        <header class="panel-head">
+          <div>
+            <p class="kicker">FIRST RUN SETUP</p>
+            <h2 id="setupTitle">初始化看板</h2>
+          </div>
+        </header>
+        <ol class="steps" id="setupSteps">
+          <li data-step="token">设置访问令牌</li>
+          <li data-step="config">导入 config.yaml</li>
+        </ol>
+
+        <section class="setup-step" id="setupTokenStep" hidden>
+          <p class="panel-note">先给看板设置一个访问令牌，之后每次打开都要输入它。令牌只以加盐哈希保存在状态库里，设置后请自己记牢。</p>
+          <div class="gate-row">
+            <input type="password" id="setupTokenInput" placeholder="至少 4 位，不含空格" autocomplete="new-password" />
+            <button type="submit" id="setupTokenSubmit">保存令牌，下一步</button>
+          </div>
+          <p class="panel-error" id="setupTokenError" hidden></p>
+        </section>
+
+        <section class="setup-step" id="setupConfigStep" hidden>
+          <p class="panel-note">把 <code>config.yaml</code> 的内容粘贴到下面，或者选择本机的 <code>config.yaml</code> 导入。校验通过并保存后，初始化才算完成。</p>
+          <div class="file-row">
+            <label class="ghost file-pick">选择 config.yaml<input type="file" id="setupFile" accept=".yaml,.yml,text/yaml,text/plain" hidden /></label>
+            <span class="file-name" id="setupFileName">尚未选择文件</span>
+          </div>
+          <textarea id="setupConfigText" spellcheck="false" wrap="off" aria-label="config.yaml 内容"></textarea>
+          <p class="panel-error" id="setupConfigError" hidden></p>
+          <footer class="panel-foot">
+            <button type="submit" id="setupConfigSubmit">保存配置并完成初始化</button>
+          </footer>
+        </section>
+      </form>
+    </div>
+
+    <div class="panel" id="notifyPanel" hidden>
+      <form class="panel-card" id="notifyForm" role="dialog" aria-modal="true" aria-labelledby="notifyTitle">
+        <header class="panel-head">
+          <div>
+            <p class="kicker">NOTIFICATIONS</p>
+            <h2 id="notifyTitle">通知设置</h2>
+          </div>
+          <button type="button" class="panel-close" data-close="notifyPanel" aria-label="关闭">×</button>
+        </header>
+        <p class="panel-note" id="notifySource"></p>
+        <fieldset class="fieldset">
+          <legend>Telegram</legend>
+          <label class="field"><span>Bot Token</span><input type="password" id="tgToken" autocomplete="off" placeholder="123456789:AA…" /></label>
+          <label class="field"><span>Chat ID</span><input type="text" id="tgChat" autocomplete="off" placeholder="如 123456789 或 -100…" /></label>
+          <div class="field-row">
+            <label class="field"><span>HTTP 代理（可选）</span><input type="text" id="tgProxy" autocomplete="off" placeholder="http://127.0.0.1:7890" /></label>
+            <label class="field"><span>API 地址（可选）</span><input type="text" id="tgApiRoot" autocomplete="off" placeholder="https://api.telegram.org" /></label>
+          </div>
+          <p class="field-hint">Bot Token 和 Chat ID 都留空表示在看板里关闭 Telegram。这里保存的设置存在状态库里，不会改动 <code>config.yaml</code>。</p>
+        </fieldset>
+        <div class="fieldset" id="webhookBox" hidden>
+          <p class="fieldset-title">通用 Webhook（来自 config.yaml，只读）</p>
+          <ul class="hook-list" id="hookList"></ul>
+        </div>
+        <p class="panel-error" id="notifyError" hidden></p>
+        <footer class="panel-foot">
+          <button type="button" class="ghost" id="notifyTest">发送测试通知</button>
+          <button type="submit" class="primary" id="notifySave">保存设置</button>
+        </footer>
+      </form>
+    </div>
+
+    <div class="panel" id="configPanel" hidden>
+      <div class="panel-card panel-card-wide" role="dialog" aria-modal="true" aria-labelledby="configTitle">
+        <header class="panel-head">
+          <div>
+            <p class="kicker">CONFIG.YAML</p>
+            <h2 id="configTitle">编辑配置</h2>
+          </div>
+          <button type="button" class="panel-close" data-close="configPanel" aria-label="关闭">×</button>
+        </header>
+        <p class="panel-note">保存前会按现有规则校验整份 YAML，通过后写入 <code id="configPath">config.yaml</code> 并立即生效。监听地址、端口和 <code>web.token</code> 的修改需要重启看板。</p>
+        <textarea id="configText" spellcheck="false" wrap="off" aria-label="config.yaml 内容"></textarea>
+        <p class="panel-error" id="configError" hidden></p>
+        <footer class="panel-foot">
+          <span class="panel-meta" id="configMeta"></span>
+          <button type="button" class="ghost" id="configReload">重新读取</button>
+          <button type="button" class="primary" id="configSave">保存并应用</button>
+        </footer>
+      </div>
     </div>
 
     <div class="toast" id="toast" hidden></div>

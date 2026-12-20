@@ -108,6 +108,10 @@ export class Store {
         notified INTEGER NOT NULL DEFAULT 0,
         notify_error TEXT
       );
+      CREATE TABLE IF NOT EXISTS app_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
     `);
     // 旧版本的状态库没有 monitored 列（当时页面上所有套餐都监控），原地补上，默认都不监控
     const columns = (this.db.prepare('PRAGMA table_info(item_state)').all() as Row[]).map((column) => column['name']);
@@ -243,6 +247,20 @@ export class Store {
 
   pruneEvents(keep = 2000): void {
     this.db.prepare('DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?').run(keep);
+  }
+
+  /** 看板设置（访问令牌哈希、通知渠道、初始化标记）也落在状态库里，容器重建后仍在。 */
+  getMeta(key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM app_meta WHERE key = ?').get(key) as Row | undefined;
+    return str(row?.['value']);
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db.prepare('INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+  }
+
+  deleteMeta(key: string): void {
+    this.db.prepare('DELETE FROM app_meta WHERE key = ?').run(key);
   }
 
   close(): void {

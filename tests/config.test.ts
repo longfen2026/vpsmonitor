@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseHtmlItems } from '../src/core/checkers/html.ts';
-import { ConfigLoader, expandEnv, loadConfigFile } from '../src/config/loader.ts';
+import { ConfigLoader, ConfigWriteError, expandEnv, loadConfigFile } from '../src/config/loader.ts';
 import { ConfigError, DEFAULT_USER_AGENT, parseConfig, parseDuration, vendorOf } from '../src/config/schema.ts';
 import { fixture, makeConfig, tempDir } from './helpers.ts';
 
@@ -199,6 +199,35 @@ test('ConfigLoader：reload 与 watch', async (t) => {
   await new Promise((resolve) => setTimeout(resolve, 600));
   assert.deepEqual(changes, ['change:A3', 'change:A4', 'change:A5']);
   assert.equal(errors.length, 1, '替换文件不算错误');
+});
+
+test('ConfigLoader：saveConfigText 校验后原子写入，非法内容不覆盖原文件', (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'config.yaml');
+  const original = 'web:\n  enabled: false\nsources:\n  - id: a\n    name: A\n    type: html\n    url: https://e.com\n    items: { selector: ".i", name: ".n" }\n';
+  writeFileSync(file, original);
+  const loader = new ConfigLoader(file, {});
+
+  const next = 'web:\n  enabled: false\nsources:\n  - id: b\n    name: B\n    type: html\n    url: https://e.com\n    items: { selector: ".i", name: ".n" }\n';
+  assert.equal(loader.saveConfigText(next).sources[0]?.id, 'b');
+  assert.equal(readFileSync(file, 'utf8'), next, '原样写入');
+  assert.equal(loader.current.sources[0]?.id, 'b', '保存后当前配置同步更新');
+  assert.deepEqual(loader.reload().sources.map((source) => source.id), ['b']);
+  assert.deepEqual(readdirSync(dir), ['config.yaml'], '不留临时文件');
+
+  assert.throws(() => loader.saveConfigText('sources: [ { id: "a" '), /不是合法的 YAML/);
+  assert.throws(() => loader.saveConfigText('sources: []\n'), /配置校验失败/);
+  assert.equal(readFileSync(file, 'utf8'), next, '校验失败不落盘');
+  assert.equal(loader.current.sources.length, 1);
+
+  // 写入失败（只读挂载、权限不足）单独归类，看板据此返回 500 而不是 400
+  rmSync(file);
+  mkdirSync(file);
+  assert.throws(
+    () => loader.saveConfigText(next),
+    (err: unknown) => err instanceof ConfigWriteError && new RegExp(`保存 .*config\\.yaml 失败`).test(err.message),
+  );
+  assert.equal(loader.current.sources.length, 1, '写入失败不影响当前配置');
 });
 
 test('仓库默认配置：两家商店的全部分组都在，默认没有任何预选规则', () => {

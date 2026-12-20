@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { test, type TestContext } from 'node:test';
-import type { StatusSnapshot } from '../src/app.ts';
+import type { NotificationSettingsView, SetupStatus, StatusSnapshot } from '../src/app.ts';
 import type { EventRecord } from '../src/core/types.ts';
 import { WebServer, type WebDeps } from '../src/web/server.ts';
 
@@ -165,4 +165,87 @@ test('WebServer：token 为空时不鉴权；构建产物存在时提供看板�
   const script = await fetch(`${base}/app.js`);
   assert.equal(script.status, 200);
   assert.equal((await fetch(`${base}/server.js`)).status, 404, '服务端代码不应作为静态文件暴露');
+});
+
+test('WebServer：初始化与运行期接口按动态鉴权放行，并能改配置和通知设置', async (t) => {
+  let status: SetupStatus = { tokenSource: null, authRequired: false, initialized: false };
+  let configText = 'web:\n  token: ""\n';
+  const saved: unknown[] = [];
+  const drafts: unknown[] = [];
+  let notifications: NotificationSettingsView = { telegram: null, source: 'none', webhooks: [] };
+
+  const { base, deps } = await start(t, '');
+  Object.assign(deps, {
+    auth: {
+      required: () => status.authRequired,
+      verify: (provided: string | undefined) => provided === 'console-token',
+    },
+    setupStatus: () => status,
+    setWebToken: (value: string) => {
+      if (value.length < 4) throw new Error('令牌太短');
+      status = { tokenSource: 'console', authRequired: true, initialized: status.initialized };
+    },
+    configPath: '/app/config/config.yaml',
+    configText: () => configText,
+    saveConfigText: (text: string) => {
+      saved.push(text);
+      configText = text;
+      status = { ...status, initialized: true };
+      return {} as never;
+    },
+    notificationSettings: () => notifications,
+    saveNotificationSettings: (draft: unknown) => {
+      drafts.push(draft);
+      notifications = { ...notifications, telegram: { bot_token: '1:a', chat_id: '2' } };
+      return notifications;
+    },
+  } satisfies Partial<WebDeps>);
+
+  // 尚未设置令牌：公开接口免鉴权，业务接口也能访问（与老配置 token 为空一致）
+  assert.deepEqual(await (await fetch(`${base}/api/setup/status`)).json(), status);
+  assert.equal((await fetch(`${base}/api/status`)).status, 200);
+
+  // 设置令牌后立即生效，旧请求没带令牌被拒
+  const setToken = await fetch(`${base}/api/setup/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: 'console-token' }),
+  });
+  assert.equal(setToken.status, 200);
+  assert.deepEqual(await setToken.json(), { token: 'console-token', status });
+  assert.equal((await fetch(`${base}/api/setup/status`)).status, 200, '状态接口始终公开');
+  assert.equal((await fetch(`${base}/api/status`)).status, 401);
+  const auth = { authorization: 'Bearer console-token' };
+
+  // 未完成初始化也能读配置（向导预填），写入后 initialized 变 true
+  const before = await fetch(`${base}/api/config`, { headers: auth });
+  assert.equal(before.status, 200);
+  assert.deepEqual(await before.json(), { path: '/app/config/config.yaml', text: configText });
+  const put = await fetch(`${base}/api/config`, {
+    method: 'PUT',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ text: 'web:\n  token: "x"\n' }),
+  });
+  assert.equal(put.status, 200);
+  assert.equal(saved.length, 1);
+  assert.equal((await put.json() as { status: SetupStatus }).status.initialized, true);
+
+  // 通知设置：读取、保存、测试草稿
+  const settings = await fetch(`${base}/api/settings/notifications`, { headers: auth });
+  assert.deepEqual(await settings.json(), notifications);
+  const putSettings = await fetch(`${base}/api/settings/notifications`, {
+    method: 'PUT',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ bot_token: '1:a', chat_id: '2' }),
+  });
+  assert.equal(putSettings.status, 200);
+  assert.equal(drafts.length, 1);
+  assert.deepEqual(drafts[0], { bot_token: '1:a', chat_id: '2' });
+
+  const test = await fetch(`${base}/api/notify/test`, {
+    method: 'POST',
+    headers: { ...auth, 'content-type': 'application/json' },
+    body: JSON.stringify({ bot_token: '', chat_id: '' }),
+  });
+  assert.equal(test.status, 200);
 });
