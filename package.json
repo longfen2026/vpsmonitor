@@ -1,6 +1,6 @@
 {
   "name": "vpsmonitor",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "VPS 库存监控：轮询站点库存，有货时推送 Telegram 通知，自带轻量看板，以 Docker 运行",
   "type": "module",
