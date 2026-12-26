@@ -469,6 +469,13 @@ input[type="search"]:focus {
   transform: none;
 }
 
+.card-head h3 small.chip-interval {
+  border-color: var(--ink-3);
+  color: var(--ink-3);
+  transform: none;
+  cursor: help;
+}
+
 .card-state {
   flex: 0 1 auto;
   max-width: 60%;

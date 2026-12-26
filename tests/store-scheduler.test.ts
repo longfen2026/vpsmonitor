@@ -245,6 +245,57 @@ test('Scheduler：skipped 不计失败也不回调 onCycle，trigger 以 force �
   assert.equal(scheduler.status('idle')?.failures, 0);
 });
 
+test('Scheduler：热重载只改间隔时不重新检查，下一次检查按新间隔重排', async (t) => {
+  const items = { selector: '.i', name: '.n' };
+  const global = (interval: string) => ({ min_interval: '5ms', host_gap: '1ms', interval });
+  const source = (id: string, extra: Record<string, unknown> = {}) => ({ id, name: id, type: 'html', url: `https://h.com/${id}`, items, ...extra });
+  // own 写了自己的 interval；inherit 没写，跟随 global.interval
+  let config = makeConfig({ global: global('2s'), sources: [source('own', { interval: '2s' }), source('inherit')] });
+  const calls: Record<string, number> = { own: 0, inherit: 0 };
+  const ran = (id: string) => calls[id] ?? 0;
+  const scheduler = new Scheduler({
+    getSources: () => config.sources,
+    getConfig: () => config,
+    execute: async (source) => {
+      calls[source.id] = (calls[source.id] ?? 0) + 1;
+      return 'ok';
+    },
+    random: () => 0.5, // 抖动为零，间隔就是配置值
+  });
+  t.after(() => scheduler.stop());
+  scheduler.start();
+  await until(() => ran('own') >= 1 && ran('inherit') >= 1, 1500);
+  const nextIn = (id: string) => (scheduler.status(id)?.nextRunAt ?? 0) - Date.now();
+
+  // 改源自己的 interval：不重启（重启会立刻多发一次请求），只是下一轮提前到 300ms 后
+  config = makeConfig({ global: global('2s'), sources: [source('own', { interval: '300ms' }), source('inherit')] });
+  scheduler.sync();
+  assert.ok(nextIn('own') <= 300 && nextIn('own') > 200, `own 应在约 300ms 后再查，实际还要等 ${nextIn('own')}ms`);
+  await sleep(60);
+  assert.equal(calls.own, 1, '改间隔本身不触发检查');
+  assert.equal(nextIn('inherit') > 1500, true, '写了自己 interval 的源不受别人改动的影响');
+  await until(() => ran('own') >= 3, 1000);
+
+  // 改 global.interval：跟随它的源不用等满原来的 2s，新间隔早已到期就马上补一轮
+  config = makeConfig({ global: global('300ms'), sources: [source('own', { interval: '300ms' }), source('inherit')] });
+  scheduler.sync();
+  assert.ok(nextIn('inherit') <= 300, `跟随 global 的源应按新间隔重排，实际还要等 ${nextIn('inherit')}ms`);
+  await until(() => ran('inherit') >= 3, 900);
+
+  // 改长：从上一次检查结束的时刻起按新间隔等，之后这段时间里不再有请求
+  config = makeConfig({ global: global('5s'), sources: [source('own', { interval: '300ms' }), source('inherit')] });
+  scheduler.sync();
+  assert.ok(nextIn('inherit') > 4000, `改长后应等到约 5s 再查，实际还要等 ${nextIn('inherit')}ms`);
+  const seen = ran('inherit');
+  await sleep(400);
+  assert.equal(ran('inherit'), seen, '改长后旧的检查时间点不应再触发');
+
+  // 间隔以外的改动（比如换了地址）仍然立即重启
+  config = makeConfig({ global: global('5s'), sources: [source('own', { interval: '300ms' }), source('inherit', { url: 'https://h.com/other' })] });
+  scheduler.sync();
+  await until(() => ran('inherit') >= seen + 1, 500);
+});
+
 test('Store：hasMonitored 按数据源判断有没有选中监控的套餐', (t) => {
   const { store } = tempStore(t);
   store.saveItem(item({ key: 's1::a', monitored: true }));

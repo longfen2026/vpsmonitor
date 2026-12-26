@@ -203,3 +203,54 @@ test('App 端到端：本地页面 → 调度 → 勾选监控 → 状态机 →
   assert.equal(hits, hitsAfterStop, 'stop 后不再轮询');
   await app.stop();
 });
+
+test('App：在看板里改轮询间隔并保存，下一次检查立即按新间隔排定', async (t: TestContext) => {
+  let hits = 0;
+  const server = http.createServer((_req, res) => {
+    hits += 1;
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.end(page(0));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'vpsmonitor-test-')).replace(/\\/g, '/');
+  const configPath = path.join(dir, 'config.yaml');
+  const configWith = (interval: string) => yaml(dir, port).replace('interval: 60ms', `interval: ${interval}`);
+  writeFileSync(configPath, configWith('60ms'));
+  const app = new App({ configPath, env: {} });
+  t.after(async () => {
+    await app.stop();
+    rmDir(dir);
+  });
+  await app.start();
+  await until(() => app.snapshot().sources[0]?.status === 'ok', '首轮检查完成');
+  // 勾选一个套餐，这个源才会持续抓取（没有监控项的源查过一次后就暂停，不再发请求）
+  const planA = app.snapshot().items[0]!;
+  assert.equal(app.setMonitored([planA.key], true), 1);
+  const waiting = () => app.snapshot().sources[0]?.running === false;
+  await until(() => hits >= 2 && waiting(), '勾选后的立即检查完成');
+
+  // 调长：下一轮从上一次检查结束的时刻起按新间隔算，不再是原来的时间点
+  const seen = hits;
+  app.saveConfigText(configWith('400ms'));
+  let snap = app.snapshot();
+  assert.equal(snap.settings.interval, 400);
+  const wait = snap.sources[0]!.nextRunAt! - snap.generatedAt;
+  assert.ok(wait > 300, `改长后应等约 400ms 再查，实际只等 ${wait}ms`);
+  assert.equal(hits, seen, '改间隔本身不发请求');
+
+  // 等这一轮（按 400ms 的节奏）跑完、循环回到等待状态
+  await until(() => hits >= seen + 1 && waiting(), '按新节奏跑完下一轮');
+  const seenAgain = hits;
+  app.saveConfigText(configWith('20ms'));
+  snap = app.snapshot();
+  assert.equal(snap.settings.interval, 20);
+  assert.ok(snap.sources[0]!.nextRunAt! - snap.generatedAt <= 25, '改短后下一轮马上就到，不用等完原来的 400ms');
+  assert.equal(hits, seenAgain, '改间隔本身不发请求');
+  await until(() => hits >= seenAgain + 3, '之后按新间隔高频检查', 500);
+});

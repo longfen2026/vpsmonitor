@@ -349,7 +349,9 @@ function renderSubtitle(): void {
   const { settings } = snapshot;
   const channels = settings.notifiers.length > 0 ? settings.notifiers.join(' / ') : '未配置（有货只记录到看板）';
   byId('subtitle').innerHTML =
-    `每 ${esc(durationLabel(settings.interval))} 巡检一次<span class="sep">·</span>` +
+    `<span title="默认间隔。自己配置了 interval 的分组不跟随它，看板上会标出「每 N 一次」">每 ${esc(
+      durationLabel(settings.interval),
+    )} 巡检一次</span><span class="sep">·</span>` +
     `通知渠道：${esc(channels)}<span class="sep">·</span>` +
     `更新于 <span data-rel="generatedAt">${esc(rel(snapshot.generatedAt, renderedAt))}</span>`;
 }
@@ -461,6 +463,13 @@ const watchButton = (scope: WatchScope, id: string, monitored: boolean, disabled
 const vendorDisabled = (vendor: VendorView, monitored: boolean): boolean =>
   monitored ? vendor.monitored >= vendor.total : vendor.monitored === 0;
 
+/** 分组自己配置了 interval、和默认间隔不同时的说明（如「每 5 分钟一次」）；跟随 global.interval 的返回空串。 */
+function ownInterval(source: SourceRow): string {
+  return snapshot && source.interval !== snapshot.settings.interval ? `每 ${durationLabel(source.interval)}一次` : '';
+}
+
+const OWN_INTERVAL_TITLE = '这个分组自己配置了 interval，不跟随 global.interval；要调它的频率改配置里它自己的 interval';
+
 function vendorSection(vendor: VendorView): string {
   const cards = vendor.sources.filter((entry) => entry.expanded);
   const folds = vendor.sources.filter((entry) => !entry.expanded);
@@ -509,10 +518,12 @@ function itemRow(item: ItemRow, source: SourceRow): string {
 
 function cardInner(entry: SourceView): string {
   const { source, rows } = entry;
+  const own = ownInterval(source);
   const chips =
     (source.monitoredCount > 0 ? ` <small class="chip-watch">监控 ${source.monitoredCount}</small>` : '') +
     (source.polling ? '' : ' <small class="chip-paused">已暂停</small>') +
-    (source.inStockCount > 0 ? ` <small>有货 ${source.inStockCount}</small>` : '');
+    (source.inStockCount > 0 ? ` <small>有货 ${source.inStockCount}</small>` : '') +
+    (own ? ` <small class="chip-interval" title="${OWN_INTERVAL_TITLE}">${esc(own)}</small>` : '');
   const error = source.lastError && source.status === 'error' ? `<div class="card-error">${esc(source.lastError)}</div>` : '';
   const empty = source.status === 'pending' ? '等待首次检查' : '没有解析到套餐';
   return `<header class="card-head">
@@ -552,7 +563,12 @@ function foldInner(entry: SourceView): string {
       : source.inStockCount > 0
         ? `有货 ${source.inStockCount}`
         : '';
-  const meta = [`共 ${source.itemCount} 个套餐`, source.monitoredCount > 0 ? `监控 ${source.monitoredCount}` : '', stock]
+  const meta = [
+    `共 ${source.itemCount} 个套餐`,
+    source.monitoredCount > 0 ? `监控 ${source.monitoredCount}` : '',
+    stock,
+    ownInterval(source),
+  ]
     .filter(Boolean)
     .join(' · ');
   return `<span class="fold-mark" aria-hidden="true">▸</span>
@@ -577,6 +593,9 @@ function sourceSignature(entry: SourceView): string {
     source.inStockCount,
     source.unknownCount,
     source.polling,
+    // 自定义间隔的标记取决于「自己的 interval」和「global.interval」是否相同
+    source.interval,
+    snapshot?.settings.interval,
     entry.rows.map((row) => [row.key, row.status, row.quantity, row.stale, row.monitored, row.price, row.url]),
   ]);
 }

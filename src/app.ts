@@ -402,7 +402,10 @@ export class App {
     this.notifications = this.rebuildNotifications();
     if (this.started) this.scheduler.sync();
     this.configError = null;
-    log.info(`配置已热重载：${next.sources.length} 个数据源`, { notifiers: this.notifications.names });
+    log.info(`配置已热重载：${next.sources.length} 个数据源`, {
+      interval: `${next.global.interval}ms`,
+      notifiers: this.notifications.names,
+    });
     if (
       previous.web.enabled !== next.web.enabled ||
       previous.web.host !== next.web.host ||

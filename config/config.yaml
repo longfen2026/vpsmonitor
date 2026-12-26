@@ -8,7 +8,7 @@
 # 要修改时，把宿主机上含 config.yaml 的目录映射到容器的 /app/config（会盖掉内置的那份），见 README。
 
 global:
-  interval: 60s # 默认轮询间隔，不能小于 min_interval
+  interval: 60s # 默认轮询间隔：没单独写 interval 的分组都按它来，改完保存即生效。不能小于 min_interval
   min_interval: 10s
   timeout: 30s # 从国内访问 PoloCloud 单次要 5~10 秒，超时别设太短
   concurrency: 3 # 同时进行的抓取数上限
@@ -67,10 +67,11 @@ x-polocloud-items: &polocloud-items
 x-polocloud: &polocloud
   type: html
   vendor: PoloCloud
-  interval: 60s
+  # 不写 interval：跟随 global.interval
   items: *polocloud-items
 
-# 页面上没有库存数字的分组：判断不了补货，列出来只是为了能在看板上挑选，所以查得慢一些
+# 页面上没有库存数字的分组：判断不了补货，列出来只是为了能在看板上挑选，所以查得慢一些。
+# 这里自己写了 interval，就不跟 global.interval 走了；要调这些分组的频率改下面这一行
 x-polocloud-slow: &polocloud-slow
   <<: *polocloud
   interval: 5m
@@ -85,7 +86,6 @@ x-vpssoy-items: &vpssoy-items
 x-vpssoy: &vpssoy
   type: html
   vendor: VPS.SOY
-  interval: 60s
   expect: "购物车"
   items: *vpssoy-items
 
@@ -123,7 +123,7 @@ sources:
 
   # ---------- PoloCloud：商店全部 27 个分组 ----------
   # PoloCloud 对不存在的分组地址会静默返回默认分组页，所以每个源都用 expect 核对页面标题。
-  # 前 14 个分组里有套餐开了库存控制（页面带「N 可用」），能判断补货，每分钟查一次。
+  # 前 14 个分组里有套餐开了库存控制（页面带「N 可用」），能判断补货，按 global.interval 的默认间隔查。
   - id: polocloud-dedicated
     name: PoloCloud · 独立服务器
     url: https://polocloud.net/index.php?rp=/store/dedicated-server

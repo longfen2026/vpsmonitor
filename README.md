@@ -9,7 +9,7 @@ VPS 库存监控：按设定间隔轮询商品页，**选中的套餐库存 > 0 
 - 异常可见：页面改版、被拦截、解析不到商品都会在看板和日志里报「异常」，不会误报成有货
 - 镜像无原生依赖，`npm ci` 即可构建
 
-默认配置已内置 **PoloCloud**（全部 27 个分组）和 **VPS.SOY**（全部 7 个商品组），共 202 个套餐。其中 PoloCloud 有 13 个分组目前没开库存控制、页面没有库存数字，每 5 分钟查一次；其余每分钟一次。
+默认配置已内置 **PoloCloud**（全部 27 个分组）和 **VPS.SOY**（全部 7 个商品组），共 202 个套餐。其中 PoloCloud 有 13 个分组目前没开库存控制、页面没有库存数字，在自己的分组配置里写了 `interval: 5m`；其余分组都跟随 `global.interval`（默认每分钟一次）。
 
 ## 快速开始（Docker）
 
@@ -142,7 +142,7 @@ npm start            # = node dist/cli.js run
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
-| `global.interval` | `60s` | 默认轮询间隔，每个数据源可覆盖；不能小于 `min_interval`（`10s`） |
+| `global.interval` | `60s` | 默认轮询间隔，没写 `interval` 的数据源都用它；保存后立即生效，下一轮按新间隔重新排定，不用重启。数据源可以用自己的 `interval` 覆盖（看板上会标出「每 N 一次」）；不能小于 `min_interval`（`10s`） |
 | `global.timeout` | `30s` | 单次请求超时。国内访问 PoloCloud 单次要 5~10 秒，别设太短 |
 | `global.concurrency` | `3` | 同时进行的抓取数上限 |
 | `global.host_gap` | `2s` | 同一站点两次请求的最小间隔 |
@@ -329,7 +329,7 @@ scripts/         build-ui.mjs  capture-fixtures.mjs  healthcheck.mjs  smoke-test
 
 ```bash
 npm run typecheck      # 服务端 + 测试 + 前端
-npm test               # 61 个用例，不访问网络
+npm test               # 65 个用例，不访问网络
 npm run dev            # 直接跑 TypeScript 源码
 node dist/cli.js check # 实跑所有数据源
 node scripts/capture-fixtures.mjs   # 站点改版后重新抓取测试样本

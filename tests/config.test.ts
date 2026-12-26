@@ -251,12 +251,17 @@ test('仓库默认配置：两家商店的全部分组都在，默认没有任�
     assert.ok(items.length > 0, `${source.id} 应至少解析出一个监控项`);
     total += items.length;
     const numbered = items.filter((item) => item.quantity !== null).length;
-    if (source.interval === config.global.interval) {
-      assert.ok(numbered > 0, `${source.id} 每分钟查一次，应有带库存数字的套餐`);
+    if (numbered > 0) {
+      // 有库存数字的分组不写 interval，跟随 global.interval：在看板里改默认间隔就能调它们的频率
+      assert.equal(source.interval, undefined, `${source.id} 有库存数字，应跟随 global.interval`);
     } else {
       assert.equal(source.interval, 300_000, `${source.id} 没有库存数字，应降到 5 分钟一次`);
-      assert.equal(numbered, 0, `${source.id} 现在有带库存数字的套餐了，应改回每分钟检查`);
     }
   }
   assert.equal(total, 202, '样本页面里的套餐总数变了的话，重新抓取样本并更新这个数字');
+  assert.equal(
+    config.sources.filter((source) => source.interval === undefined).length,
+    21,
+    'VPS.SOY 7 个 + PoloCloud 14 个分组跟随 global.interval，其余 13 个自己写了 5m',
+  );
 });
